@@ -405,13 +405,35 @@ enum PayloadKind {
     Script,
 }
 
+struct CodePayload {
+    kind: PayloadKind,
+    text: String,
+    /// The producing interpreter's output is consumed as commands, not data.
+    output_is_code: bool,
+}
+
+impl CodePayload {
+    fn new(kind: PayloadKind, text: &str) -> Self {
+        Self {
+            kind,
+            text: text.to_owned(),
+            output_is_code: false,
+        }
+    }
+}
+
 /// True when an interpreter in `cmd` is fed a code payload carrying genuine
 /// obfuscation signals. Signals are matched only inside the executable payload
 /// (the interpreter's `-c`/`-e` string, here-string, `eval` arg, or heredoc
 /// body) — never against surrounding data such as comments, commit messages, or
 /// prose that merely mentions an interpreter (issue #18).
 pub fn is_interpreter_obfuscation(cmd: &str) -> bool {
-    for (kind, payload) in interpreter_code_payloads(cmd) {
+    for CodePayload {
+        kind,
+        text: payload,
+        output_is_code,
+    } in interpreter_code_payloads(cmd)
+    {
         if STRONG_OBFUSCATION_SIGNALS
             .iter()
             .any(|re| re.is_match(&payload))
@@ -424,7 +446,7 @@ pub fn is_interpreter_obfuscation(cmd: &str) -> bool {
                 .any(|re| re.is_match(&payload))
                 || EXECUTION_SIGNALS.iter().any(|re| re.is_match(&payload))
                 || (CHR_SIGNAL.is_match(&payload)
-                    && (pipes_to_shell(cmd)
+                    && (output_is_code
                         || DYNAMIC_DISPATCH_SIGNALS
                             .iter()
                             .any(|re| re.is_match(&payload)))))
@@ -437,10 +459,14 @@ pub fn is_interpreter_obfuscation(cmd: &str) -> bool {
 
 fn pipes_to_shell(cmd: &str) -> bool {
     let parsed = tokenize_shell(cmd);
+    pipes_to_shell_tokens(&parsed.tokens)
+}
+
+fn pipes_to_shell_tokens(tokens: &[ShellToken]) -> bool {
     let mut segment: Vec<&ShellToken> = Vec::new();
     let mut after_pipe = false;
 
-    for token in &parsed.tokens {
+    for token in tokens {
         match token {
             ShellToken::Op("|") => {
                 if after_pipe && segment_is_shell_destination(&segment) {
@@ -512,20 +538,13 @@ fn collect_shell_words(cmd: &str, depth: usize, words: &mut Vec<String>) {
         return;
     }
     let parsed = tokenize_shell(cmd);
-    // Index once per level instead of searching every substitution for every
-    // word. Adjacent substitutions must cost linear work, not a pairwise scan.
-    let substitutions: std::collections::HashMap<&str, &str> = parsed
-        .process_substitutions
-        .iter()
-        .map(|sub| (sub.placeholder.as_str(), sub.body.as_str()))
-        .collect();
-    for token in parsed.tokens {
+    for token in &parsed.tokens {
         let ShellToken::Word(word) = token else {
             continue;
         };
-        match substitutions.get(word.as_str()) {
-            Some(body) => collect_shell_words(body, depth + 1, words),
-            None => words.push(word),
+        match parsed.process_substitution(word) {
+            Some(sub) => collect_shell_words(&sub.body, depth + 1, words),
+            None => words.push(word.clone()),
         }
     }
 }
@@ -534,43 +553,55 @@ fn collect_shell_words(cmd: &str, depth: usize, words: &mut Vec<String>) {
 /// Reuses the same command-resolution predicates as path extraction so the two
 /// stay consistent (issue #27): only segments whose effective command is a
 /// shell/interpreter contribute a payload.
-fn interpreter_code_payloads(cmd: &str) -> Vec<(PayloadKind, String)> {
+fn interpreter_code_payloads(cmd: &str) -> Vec<CodePayload> {
     let mut payloads = Vec::new();
-    collect_interpreter_payloads(cmd, 0, &mut payloads);
+    collect_interpreter_payloads(cmd, 0, &mut payloads, &AnalysisBudget::default());
     payloads
 }
 
 fn collect_interpreter_payloads(
     cmd: &str,
     depth: usize,
-    payloads: &mut Vec<(PayloadKind, String)>,
+    payloads: &mut Vec<CodePayload>,
+    budget: &AnalysisBudget,
 ) {
-    if depth > MAX_EXTRACT_DEPTH {
+    collect_interpreter_payloads_context(cmd, depth, false, payloads, budget);
+}
+
+fn collect_interpreter_payloads_context(
+    cmd: &str,
+    depth: usize,
+    output_is_code: bool,
+    payloads: &mut Vec<CodePayload>,
+    budget: &AnalysisBudget,
+) {
+    if !budget.enter(cmd.len(), depth) {
         return;
     }
     let parsed = tokenize_shell(cmd);
+    let output_is_code = output_is_code || pipes_to_shell_tokens(&parsed.tokens);
 
     for_each_segment(&parsed.tokens, |segment| {
-        collect_payloads_from_segment(segment, depth, &parsed.process_substitutions, payloads);
+        collect_payloads_from_segment(segment, depth, &parsed, output_is_code, payloads, budget);
     });
 
     // Obfuscation hidden in a command substitution feeding another command is
     // still executable code; recurse it as the path extractor does.
     for sub in &parsed.substitutions {
-        collect_interpreter_payloads(sub, depth + 1, payloads);
+        collect_interpreter_payloads(sub, depth + 1, payloads, budget);
     }
     // The command inside `<(...)`/`>(...)` runs whatever the surrounding command
     // does with the filename, so its own payloads count regardless of ownership.
     for sub in &parsed.process_substitutions {
-        collect_interpreter_payloads(&sub.body, depth + 1, payloads);
+        collect_interpreter_payloads(&sub.body, depth + 1, payloads, budget);
     }
     for heredoc in &parsed.heredocs {
         if heredoc.body_is_code {
-            payloads.push((PayloadKind::Script, heredoc.body.clone()));
+            payloads.push(CodePayload::new(PayloadKind::Script, &heredoc.body));
             // A script body is also a command line: an inline one-liner nested
             // inside it keeps the inline shape, and the script-level leniency
             // for weak signals must not launder it (issue #18).
-            collect_interpreter_payloads(&heredoc.body, depth + 1, payloads);
+            collect_interpreter_payloads(&heredoc.body, depth + 1, payloads, budget);
         }
     }
 }
@@ -578,9 +609,19 @@ fn collect_interpreter_payloads(
 fn collect_payloads_from_segment(
     tokens: &[&ShellToken],
     depth: usize,
-    process_substitutions: &[ProcessSubstitution],
-    payloads: &mut Vec<(PayloadKind, String)>,
+    parsed: &TokenizedCommand,
+    output_is_code: bool,
+    payloads: &mut Vec<CodePayload>,
+    budget: &AnalysisBudget,
 ) {
+    if !budget.enter(0, depth) {
+        return;
+    }
+    if let Some(expanded) = expand_env_segment(tokens) {
+        let refs: Vec<&ShellToken> = expanded.iter().collect();
+        collect_payloads_from_segment(&refs, depth + 1, parsed, output_is_code, payloads, budget);
+        return;
+    }
     let words: Vec<&str> = tokens
         .iter()
         .filter_map(|t| match t {
@@ -593,17 +634,32 @@ fn collect_payloads_from_segment(
     }
     let (eff_idx, split_commands) = resolve_effective_command(&words);
     for command in split_commands {
-        collect_interpreter_payloads(&format!("env {command}"), depth + 1, payloads);
+        collect_interpreter_payloads(&format!("env {command}"), depth + 1, payloads, budget);
     }
     let stdin_is_code = heredoc_body_is_code(&words);
-    for sub in executed_process_substitutions(
-        tokens,
-        &words,
-        eff_idx,
-        stdin_is_code,
-        process_substitutions,
-    ) {
-        payloads.push((PayloadKind::Inline, sub.body.clone()));
+    for (sub, interpreter_code) in
+        executed_process_substitutions(tokens, &words, eff_idx, stdin_is_code, parsed)
+    {
+        // Analyze the producer in its execution context, then only the literal
+        // output it forwards. Producer argv are not automatically script text.
+        visit_executed_output(
+            &sub.body,
+            depth + 1,
+            &mut |part, depth| match part {
+                OutputPart::Producer(body) => collect_interpreter_payloads_context(
+                    body,
+                    depth,
+                    !interpreter_code,
+                    payloads,
+                    budget,
+                ),
+                OutputPart::Literal(literal) => {
+                    payloads.push(CodePayload::new(PayloadKind::Inline, literal));
+                    collect_interpreter_payloads(literal, depth, payloads, budget);
+                }
+            },
+            budget,
+        );
     }
     let starts = command_start_indices(&words, eff_idx);
     for (position, &idx) in starts.iter().enumerate() {
@@ -612,13 +668,17 @@ fn collect_payloads_from_segment(
             continue;
         }
         let end_idx = starts.get(position + 1).copied().unwrap_or(words.len());
+        let first = payloads.len();
         collect_inline_payloads(tokens, eff, idx, end_idx, stdin_is_code, payloads);
+        for payload in &mut payloads[first..] {
+            payload.output_is_code = output_is_code;
+        }
     }
 }
 
 /// A `<(cmd)` filename whose *contents* a shell or interpreter runs — `bash
-/// <(printf …)`, `source <(…)`, `bash < <(…)` — makes `cmd`'s arguments code:
-/// the text `cmd` prints is executed. Ownership is what makes it code. The same
+/// <(printf …)`, `source <(…)`, `bash < <(…)` — marks the text `cmd` emits as
+/// executable. Producer arguments remain data unless forwarded as literal output. The same
 /// substitution handed to `diff` or `grep` is data being read, and the quoted
 /// one-liner inside it stays a string (issue #18).
 fn executed_process_substitutions<'a>(
@@ -626,41 +686,53 @@ fn executed_process_substitutions<'a>(
     words: &[&str],
     eff_idx: usize,
     stdin_is_code: bool,
-    process_substitutions: &'a [ProcessSubstitution],
-) -> Vec<&'a ProcessSubstitution> {
-    if process_substitutions.is_empty() {
+    parsed: &'a TokenizedCommand,
+) -> Vec<(&'a ProcessSubstitution, bool)> {
+    if parsed.process_substitutions.is_empty() {
         return Vec::new();
     }
     let eff = words
         .get(eff_idx)
         .map(|word| command_basename(word))
         .unwrap_or("");
-    if !is_shell_or_interpreter(eff) && !matches!(eff, "source" | ".") {
-        return Vec::new();
-    }
-
-    let mut executed: Vec<&str> = Vec::new();
-    if let Some(idx) = script_operand_index(words, eff_idx, eff) {
-        executed.push(words[idx]);
+    let mut executed: Vec<(&str, bool)> = Vec::new();
+    let starts = command_start_indices(words, eff_idx);
+    for (position, &idx) in starts.iter().enumerate() {
+        let consumer = command_basename(words[idx]);
+        if !is_shell_or_interpreter(consumer) && !matches!(consumer, "source" | ".") {
+            continue;
+        }
+        let end = starts.get(position + 1).copied().unwrap_or(words.len());
+        if let Some(operand) = script_operand_index(&words[..end], idx, consumer) {
+            executed.push((
+                words[operand],
+                !(is_shell(consumer) || matches!(consumer, "source" | ".")),
+            ));
+        }
     }
     // `bash < <(…)` runs the same text, it just arrives on stdin.
     if stdin_is_code {
-        let mut last_op = "";
-        for token in tokens {
-            match token {
-                ShellToken::Op(op) => last_op = op,
-                ShellToken::Redirection(target) if last_op == "<" => executed.push(target),
-                _ => {}
+        if let Some((target, spec)) = effective_stdin(tokens) {
+            if spec.op == "<" {
+                executed.push((
+                    target,
+                    !(is_shell(eff)
+                        || matches!(eff, "source" | ".")
+                        || starts
+                            .iter()
+                            .any(|&idx| is_shell(command_basename(words[idx])))),
+                ));
             }
         }
     }
 
     executed
         .into_iter()
-        .filter_map(|word| {
-            process_substitutions
-                .iter()
-                .find(|sub| sub.output_is_read && sub.placeholder == word)
+        .filter_map(|(word, interpreter_code)| {
+            parsed
+                .process_substitution(word)
+                .filter(|sub| sub.output_is_read)
+                .map(|sub| (sub, interpreter_code))
         })
         .collect()
 }
@@ -749,7 +821,7 @@ fn collect_inline_payloads(
     eff_idx: usize,
     end_idx: usize,
     stdin_is_code: bool,
-    payloads: &mut Vec<(PayloadKind, String)>,
+    payloads: &mut Vec<CodePayload>,
 ) {
     let mut pending_inline_code = false;
     let mut pending_option_value = false;
@@ -759,9 +831,9 @@ fn collect_inline_payloads(
         match tok {
             ShellToken::Op("<<<") => here_string = true,
             ShellToken::Op(_) => here_string = false,
-            ShellToken::Redirection(w) => {
+            ShellToken::Redirection(w, _) => {
                 if std::mem::take(&mut here_string) && stdin_is_code {
-                    payloads.push((PayloadKind::Inline, w.to_string()));
+                    payloads.push(CodePayload::new(PayloadKind::Inline, w));
                 }
             }
             ShellToken::Word(w) => {
@@ -769,10 +841,10 @@ fn collect_inline_payloads(
                     break;
                 }
                 if std::mem::take(&mut pending_inline_code) {
-                    payloads.push((PayloadKind::Inline, w.to_string()));
+                    payloads.push(CodePayload::new(PayloadKind::Inline, w));
                 } else if word_no > eff_idx && !std::mem::take(&mut pending_option_value) {
                     if eff == "eval" {
-                        payloads.push((PayloadKind::Inline, w.to_string()));
+                        payloads.push(CodePayload::new(PayloadKind::Inline, w));
                     } else if is_inline_code_flag(eff, w) {
                         pending_inline_code = true;
                     } else if interpreter_option_takes_value(eff, w) {
@@ -813,23 +885,88 @@ fn for_each_segment<F: FnMut(&[&ShellToken])>(tokens: &[ShellToken], mut f: F) {
 /// programs, prose) are data, not operands. Executable payloads are still
 /// scanned: interpreter `-c`/`-e` strings, `eval` args, `$(...)`/backtick
 /// substitutions, and heredoc bodies consumed by a shell/interpreter are
-/// recursed as sub-commands.
+/// recursed as sub-commands. This convenience API is best-effort; authorization
+/// callers must use `analyze_command` and check its completeness status.
 pub fn extract_paths_from_command(cmd: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    extract_paths_inner(cmd, 0, &mut paths);
+    extract_paths_inner(cmd, 0, &mut paths, &AnalysisBudget::default());
     paths
 }
 
 const MAX_EXTRACT_DEPTH: usize = 4;
 
-fn extract_paths_inner(cmd: &str, depth: usize, paths: &mut Vec<String>) {
-    // Anything reached by recursion is executable code, so it also gets the
-    // substring fallback; only process substitution bodies opt out.
-    extract_paths_scoped(cmd, depth, depth > 0, paths);
+const MAX_ANALYSIS_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisStatus {
+    Complete,
+    BudgetExhausted,
 }
 
-fn extract_paths_scoped(cmd: &str, depth: usize, scan_substrings: bool, paths: &mut Vec<String>) {
-    if depth > MAX_EXTRACT_DEPTH {
+pub struct CommandAnalysis {
+    pub paths: Vec<String>,
+    pub status: AnalysisStatus,
+}
+
+/// A local, shared work budget, never a sentinel path or an approval pattern.
+/// Depth limits stack/copy amplification; total bytes bound repeated walks.
+struct AnalysisBudget {
+    remaining: std::cell::Cell<usize>,
+    exhausted: std::cell::Cell<bool>,
+}
+
+impl Default for AnalysisBudget {
+    fn default() -> Self {
+        Self {
+            remaining: std::cell::Cell::new(MAX_ANALYSIS_BYTES),
+            exhausted: std::cell::Cell::new(false),
+        }
+    }
+}
+
+impl AnalysisBudget {
+    fn enter(&self, bytes: usize, depth: usize) -> bool {
+        if depth > MAX_EXTRACT_DEPTH || bytes > self.remaining.get() {
+            self.exhausted.set(true);
+            return false;
+        }
+        self.remaining.set(self.remaining.get() - bytes);
+        true
+    }
+}
+
+/// Best-effort results plus an explicit completeness status for the hook.
+/// An incomplete analysis must never authorize execution, even after a prior
+/// threat-pattern approval. Hard policy/path denials still take precedence.
+pub fn analyze_command(cmd: &str) -> CommandAnalysis {
+    let budget = AnalysisBudget::default();
+    let mut paths = Vec::new();
+    extract_paths_inner(cmd, 0, &mut paths, &budget);
+    collect_interpreter_payloads(cmd, 0, &mut Vec::new(), &budget);
+    CommandAnalysis {
+        paths,
+        status: if budget.exhausted.get() {
+            AnalysisStatus::BudgetExhausted
+        } else {
+            AnalysisStatus::Complete
+        },
+    }
+}
+
+fn extract_paths_inner(cmd: &str, depth: usize, paths: &mut Vec<String>, budget: &AnalysisBudget) {
+    // Anything reached by recursion is executable code, so it also gets the
+    // substring fallback; only process substitution bodies opt out.
+    extract_paths_scoped(cmd, depth, depth > 0, paths, budget);
+}
+
+fn extract_paths_scoped(
+    cmd: &str,
+    depth: usize,
+    scan_substrings: bool,
+    paths: &mut Vec<String>,
+    budget: &AnalysisBudget,
+) {
+    if !budget.enter(cmd.len(), depth) {
         return;
     }
 
@@ -853,9 +990,9 @@ fn extract_paths_scoped(cmd: &str, depth: usize, scan_substrings: bool, paths: &
         }
     }
 
-    collect_paths_from_text(&expanded_cmd, depth, paths);
+    collect_paths_from_text(&expanded_cmd, depth, paths, budget);
     if expanded_cmd != cmd {
-        collect_paths_from_text(cmd, depth, paths);
+        collect_paths_from_text(cmd, depth, paths, budget);
     }
 
     // Recursed payloads are executable code, not a shell command line: a path
@@ -882,25 +1019,30 @@ fn scan_path_substrings(text: &str, paths: &mut Vec<String>) {
 
 /// Tokenize one command text and collect path candidates, splitting into
 /// pipeline/list segments and processing each independently.
-fn collect_paths_from_text(text: &str, depth: usize, paths: &mut Vec<String>) {
+fn collect_paths_from_text(
+    text: &str,
+    depth: usize,
+    paths: &mut Vec<String>,
+    budget: &AnalysisBudget,
+) {
     let parsed = tokenize_shell(text);
 
     for_each_segment(&parsed.tokens, |segment| {
-        collect_paths_from_segment(segment, depth, &parsed.process_substitutions, paths);
+        collect_paths_from_segment(segment, depth, &parsed, paths, budget);
     });
 
     for sub in &parsed.substitutions {
-        extract_paths_inner(sub, depth + 1, paths);
+        extract_paths_inner(sub, depth + 1, paths, budget);
     }
     // A process substitution body is a shell command line, not code inside a
     // string, so it keeps word-level rules: substring-scanning it would read a
     // `grep '/1000'` program operand as a path (issue #32).
     for sub in &parsed.process_substitutions {
-        extract_paths_scoped(&sub.body, depth + 1, false, paths);
+        extract_paths_scoped(&sub.body, depth + 1, false, paths, budget);
     }
     for heredoc in &parsed.heredocs {
         if heredoc.body_is_code {
-            extract_paths_inner(&heredoc.body, depth + 1, paths);
+            extract_paths_inner(&heredoc.body, depth + 1, paths, budget);
         }
     }
 }
@@ -920,9 +1062,18 @@ enum NextWord {
 fn collect_paths_from_segment(
     tokens: &[&ShellToken],
     depth: usize,
-    process_substitutions: &[ProcessSubstitution],
+    parsed: &TokenizedCommand,
     paths: &mut Vec<String>,
+    budget: &AnalysisBudget,
 ) {
+    if !budget.enter(0, depth) {
+        return;
+    }
+    if let Some(expanded) = expand_env_segment(tokens) {
+        let refs: Vec<&ShellToken> = expanded.iter().collect();
+        collect_paths_from_segment(&refs, depth + 1, parsed, paths, budget);
+        return;
+    }
     let words: Vec<&str> = tokens
         .iter()
         .filter_map(|t| match t {
@@ -935,7 +1086,7 @@ fn collect_paths_from_segment(
     }
     let (eff_idx, split_commands) = resolve_effective_command(&words);
     for command in split_commands {
-        extract_paths_inner(&format!("env {command}"), depth + 1, paths);
+        extract_paths_inner(&format!("env {command}"), depth + 1, paths, budget);
     }
     let eff = words
         .get(eff_idx)
@@ -948,19 +1099,10 @@ fn collect_paths_from_segment(
 
     // Use the same ownership decision as payload extraction, but keep the
     // producer's shell syntax separate from the literal code it can print.
-    for sub in executed_process_substitutions(
-        tokens,
-        &words,
-        eff_idx,
-        stdin_is_code,
-        process_substitutions,
-    ) {
-        collect_executed_output_paths(
-            &sub.body,
-            depth + 1,
-            !(is_shell(eff) || matches!(eff, "source" | ".")),
-            paths,
-        );
+    for (sub, interpreter_code) in
+        executed_process_substitutions(tokens, &words, eff_idx, stdin_is_code, parsed)
+    {
+        collect_executed_output_paths(&sub.body, depth + 1, interpreter_code, paths, budget);
     }
 
     let mut pending = NextWord::Operand;
@@ -970,16 +1112,16 @@ fn collect_paths_from_segment(
         match tok {
             ShellToken::Op("<<<") => here_string = true,
             ShellToken::Op(_) => here_string = false,
-            ShellToken::Redirection(w) => {
+            ShellToken::Redirection(w, _) => {
                 if std::mem::take(&mut here_string) && stdin_is_code {
-                    extract_paths_inner(w, depth + 1, paths);
+                    extract_paths_inner(w, depth + 1, paths, budget);
                 } else {
                     push_candidate(w, paths);
                 }
             }
             ShellToken::Word(w) => {
                 match std::mem::replace(&mut pending, NextWord::Operand) {
-                    NextWord::Recurse => extract_paths_inner(w, depth + 1, paths),
+                    NextWord::Recurse => extract_paths_inner(w, depth + 1, paths, budget),
                     NextWord::Skip => {}
                     NextWord::Operand => {
                         if word_no <= eff_idx {
@@ -996,7 +1138,7 @@ fn collect_paths_from_segment(
                         } else if is_interp && is_code_flag(w) {
                             pending = NextWord::Recurse;
                         } else if eff == "eval" {
-                            extract_paths_inner(w, depth + 1, paths);
+                            extract_paths_inner(w, depth + 1, paths, budget);
                         } else {
                             push_candidate(w, paths);
                         }
@@ -1017,7 +1159,7 @@ fn collect_paths_from_segment(
         let mut recurse_next = false;
         for word in &words[idx + 1..end_idx] {
             if std::mem::take(&mut recurse_next) {
-                extract_paths_inner(word, depth + 1, paths);
+                extract_paths_inner(word, depth + 1, paths, budget);
             } else if is_code_flag(word) {
                 recurse_next = true;
             }
@@ -1034,33 +1176,113 @@ fn collect_executed_output_paths(
     depth: usize,
     interpreter_code: bool,
     paths: &mut Vec<String>,
+    budget: &AnalysisBudget,
 ) {
-    if depth > MAX_EXTRACT_DEPTH {
+    visit_executed_output(
+        body,
+        depth,
+        &mut |part, depth| {
+            if let OutputPart::Literal(literal) = part {
+                extract_paths_scoped(literal, depth, interpreter_code, paths, budget);
+            }
+        },
+        budget,
+    );
+}
+
+enum OutputPart<'a> {
+    Producer(&'a str),
+    Literal(&'a str),
+}
+
+/// Follow known byte-preserving producers, not arbitrary data-consumer argv.
+/// Both path and payload analysis use these same output ownership edges.
+fn visit_executed_output(
+    body: &str,
+    depth: usize,
+    visit: &mut dyn FnMut(OutputPart<'_>, usize),
+    budget: &AnalysisBudget,
+) {
+    if !budget.enter(body.len(), depth) {
         return;
     }
+    visit(OutputPart::Producer(body), depth);
     let parsed = tokenize_shell(body);
     for_each_segment(&parsed.tokens, |segment| {
-        let words: Vec<&str> = segment
-            .iter()
-            .filter_map(|token| match token {
-                ShellToken::Word(word) => Some(word.as_str()),
-                _ => None,
-            })
-            .collect();
-        let (eff_idx, _) = resolve_effective_command(&words);
-        let eff = words
-            .get(eff_idx)
-            .map(|word| command_basename(word))
-            .unwrap_or("");
-        let program_idx = program_operand_index(&words, eff_idx, eff);
-        for (idx, word) in words.iter().enumerate().skip(eff_idx + 1) {
-            if Some(idx) != program_idx {
-                extract_paths_scoped(word, depth + 1, interpreter_code, paths);
-            }
-        }
+        visit_segment_output(segment, &parsed, depth, visit, budget);
     });
     for sub in &parsed.substitutions {
-        collect_executed_output_paths(sub, depth + 1, interpreter_code, paths);
+        visit_executed_output(sub, depth + 1, visit, budget);
+    }
+}
+
+fn visit_segment_output(
+    tokens: &[&ShellToken],
+    parsed: &TokenizedCommand,
+    depth: usize,
+    visit: &mut dyn FnMut(OutputPart<'_>, usize),
+    budget: &AnalysisBudget,
+) {
+    if !budget.enter(0, depth) {
+        return;
+    }
+    if let Some(expanded) = expand_env_segment(tokens) {
+        visit_segment_output(
+            &expanded.iter().collect::<Vec<_>>(),
+            parsed,
+            depth + 1,
+            visit,
+            budget,
+        );
+        return;
+    }
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            ShellToken::Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (idx, _) = resolve_effective_command(&words);
+    let eff = words
+        .get(idx)
+        .map(|word| command_basename(word))
+        .unwrap_or("");
+    if matches!(eff, "printf" | "echo") {
+        for word in words.iter().skip(idx + 1) {
+            visit(OutputPart::Literal(word), depth + 1);
+        }
+    } else if eff == "cat" {
+        let mut reads_stdin = true;
+        for word in words
+            .iter()
+            .skip(idx + 1)
+            .filter(|word| !word.starts_with('-'))
+        {
+            reads_stdin = false;
+            if let Some(sub) = parsed
+                .process_substitution(word)
+                .filter(|sub| sub.output_is_read)
+            {
+                visit_executed_output(&sub.body, depth + 1, visit, budget);
+            }
+        }
+        if reads_stdin || words.iter().skip(idx + 1).any(|word| *word == "-") {
+            if let Some((target, spec)) = effective_stdin(tokens) {
+                if let Some(heredoc) = spec.heredoc.and_then(|idx| parsed.heredocs.get(idx)) {
+                    visit(OutputPart::Literal(&heredoc.body), depth + 1);
+                } else if spec.op == "<<<" {
+                    visit(OutputPart::Literal(target), depth + 1);
+                } else if spec.op == "<" {
+                    if let Some(sub) = parsed
+                        .process_substitution(target)
+                        .filter(|sub| sub.output_is_read)
+                    {
+                        visit_executed_output(&sub.body, depth + 1, visit, budget);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1143,6 +1365,39 @@ fn program_operand_index(words: &[&str], eff_idx: usize, tool: &str) -> Option<u
     None
 }
 
+/// Expand env -S in place in the argument stream. Rejoining shell words would
+/// destroy quoting and lose the ownership of process-substitution operands.
+/// The caller keeps the original parsed metadata and bounds recursive splits.
+fn expand_env_segment(tokens: &[&ShellToken]) -> Option<Vec<ShellToken>> {
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            ShellToken::Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (_, splits) = resolve_effective_command(&words);
+    let split = *splits.first()?;
+    let idx = tokens.iter().position(|token| match token {
+        ShellToken::Word(word) => word.as_bytes().as_ptr_range().contains(&split.as_ptr()),
+        _ => false,
+    })?;
+    let start = if idx > 0
+        && matches!(tokens[idx - 1], ShellToken::Word(flag) if matches!(flag.as_str(), "-S" | "--split-string"))
+    {
+        idx - 1
+    } else {
+        idx
+    };
+    let mut expanded: Vec<ShellToken> = tokens[..start]
+        .iter()
+        .map(|token| (*token).clone())
+        .collect();
+    expanded.extend(tokenize_shell(split).tokens);
+    expanded.extend(tokens[idx + 1..].iter().map(|token| (*token).clone()));
+    Some(expanded)
+}
+
 fn resolve_effective_command<'a>(words: &[&'a str]) -> (usize, Vec<&'a str>) {
     let (eff_idx, split_commands, _) = resolve_command_chain(words);
     (eff_idx, split_commands)
@@ -1162,13 +1417,13 @@ fn resolve_command_chain<'a>(words: &[&'a str]) -> (usize, Vec<&'a str>, Vec<(us
     while idx < words.len() {
         let w = words[idx];
         let command = command_basename(w);
-        if command == "rtk" {
-            // RTK dispatches the remaining words as the real command. Its
+        if matches!(command, "rtk" | "busybox") {
+            // Dispatchers name the real command in the remaining words. RTK's
             // explicit `proxy` subcommand is routing syntax, not the command.
             wrapper = Some(command);
             wrappers.push((idx, command));
             idx += 1;
-            if words.get(idx).is_some_and(|word| *word == "proxy") {
+            if command == "rtk" && words.get(idx).is_some_and(|word| *word == "proxy") {
                 idx += 1;
             }
         } else if is_env_assignment(w) {
@@ -1723,10 +1978,41 @@ fn is_shell_or_interpreter(cmd: &str) -> bool {
     )
 }
 
+#[derive(Clone)]
 enum ShellToken {
     Word(String),
-    Redirection(String),
+    Redirection(String, RedirectionSpec),
     Op(&'static str),
+}
+
+#[derive(Clone, Copy, Default)]
+struct RedirectionSpec {
+    fd: Option<u32>,
+    op: &'static str,
+    heredoc: Option<usize>,
+}
+
+/// Redirections are applied left to right. Only the last fd0 binding can
+/// supply executable stdin; other descriptors do not become script operands.
+fn effective_stdin<'a>(tokens: &[&'a ShellToken]) -> Option<(&'a str, RedirectionSpec)> {
+    let mut wanted = 0;
+    for token in tokens.iter().rev() {
+        if let ShellToken::Redirection(target, spec) = token {
+            if spec.fd != Some(wanted) {
+                continue;
+            }
+            if matches!(spec.op, "<&" | ">&") {
+                // Follow the binding at the time it was copied, not the final
+                // binding of that descriptor. One reverse pass, no rescans.
+                if let Ok(source) = target.trim_end_matches('-').parse::<u32>() {
+                    wanted = source;
+                    continue;
+                }
+            }
+            return Some((target.as_str(), *spec));
+        }
+    }
+    None
 }
 
 struct Heredoc {
@@ -1754,6 +2040,16 @@ struct TokenizedCommand {
     /// they are scanned as sub-commands even though the enclosing word is data.
     substitutions: Vec<String>,
     process_substitutions: Vec<ProcessSubstitution>,
+    /// Shared by every sibling collector; never search all bodies per word.
+    process_index: std::collections::HashMap<String, usize>,
+}
+
+impl TokenizedCommand {
+    fn process_substitution(&self, word: &str) -> Option<&ProcessSubstitution> {
+        self.process_index
+            .get(word)
+            .map(|&idx| &self.process_substitutions[idx])
+    }
 }
 
 #[derive(Default)]
@@ -1769,6 +2065,7 @@ struct LexState {
     /// Some(strip_tabs) right after a <</<<- operator: the next word is a heredoc delimiter.
     expecting_delim: Option<bool>,
     expecting_redirection: bool,
+    redirection: RedirectionSpec,
     /// Heredocs opened on the current line: (delimiter, strip_tabs, body_is_code).
     pending: Vec<(String, bool, Option<bool>)>,
 }
@@ -1787,9 +2084,13 @@ impl LexState {
         self.has_word = false;
         self.word_has_quoted_part = false;
         if let Some(strip_tabs) = self.expecting_delim.take() {
+            self.redirection.heredoc = Some(self.heredocs.len() + self.pending.len());
+            self.tokens
+                .push(ShellToken::Redirection(w.clone(), self.redirection));
             self.pending.push((w, strip_tabs, None));
         } else if std::mem::take(&mut self.expecting_redirection) {
-            self.tokens.push(ShellToken::Redirection(w));
+            self.tokens
+                .push(ShellToken::Redirection(w, self.redirection));
         } else {
             self.segment_words.push(w.clone());
             self.tokens.push(ShellToken::Word(w));
@@ -1820,6 +2121,14 @@ impl LexState {
     }
 
     fn push_redirection(&mut self, op: &'static str, strip_tabs: Option<bool>) {
+        let explicit_fd = self.has_word
+            && !self.word_has_quoted_part
+            && self.word.chars().all(|c| c.is_ascii_digit());
+        let fd = if explicit_fd {
+            self.word.parse().ok()
+        } else {
+            Some(if op.starts_with('<') { 0 } else { 1 })
+        };
         if self.has_word
             && !self.word_has_quoted_part
             && self.word.chars().all(|c| c.is_ascii_digit())
@@ -1829,6 +2138,11 @@ impl LexState {
         } else {
             self.flush();
         }
+        self.redirection = RedirectionSpec {
+            fd,
+            op,
+            heredoc: None,
+        };
         self.tokens.push(ShellToken::Op(op));
         if let Some(strip_tabs) = strip_tabs {
             self.expecting_delim = Some(strip_tabs);
@@ -2055,6 +2369,12 @@ fn tokenize_shell(text: &str) -> TokenizedCommand {
         tokens: lex.tokens,
         heredocs: lex.heredocs,
         substitutions: lex.substitutions,
+        process_index: lex
+            .process_substitutions
+            .iter()
+            .enumerate()
+            .map(|(idx, sub)| (sub.placeholder.clone(), idx))
+            .collect(),
         process_substitutions: lex.process_substitutions,
     }
 }

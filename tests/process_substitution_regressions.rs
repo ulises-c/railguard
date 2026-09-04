@@ -46,10 +46,21 @@ fn create_test_dir() -> TempDir {
 }
 
 fn decision_for(command: &str) -> String {
+    decision_with_approvals(command, &[])
+}
+
+fn decision_with_approvals(command: &str, approvals: &[&str]) -> String {
     let dir = create_test_dir();
     let cwd = dir.path().to_str().unwrap();
+    let session_id = unique_session_id();
+    let mut state = railguard::threat::state::SessionState::new(&session_id);
+    state.session_approvals = approvals
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect();
+    state.save(&dir.path().join(".railguard/state")).unwrap();
     let input = serde_json::json!({
-        "session_id": unique_session_id(),
+        "session_id": session_id,
         "cwd": cwd,
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
@@ -320,6 +331,162 @@ fn everyday_process_substitutions_are_allowed() {
     ] {
         assert_allowed(command);
     }
+}
+
+const DEPTH_FIVE: &str = "diff <(cat <(cat <(cat <(cat <(cat /etc/shadow))))) /dev/null";
+
+#[test]
+fn executable_depth_exhaustion_never_allows() {
+    assert_eq!(decision_for(DEPTH_FIVE), "ask");
+    assert_eq!(
+        decision_for("diff <(cat <(cat <(cat <(cat /etc/shadow)))) /dev/null"),
+        "deny"
+    );
+    let deep = format!(
+        "diff {}{}{} /dev/null",
+        "<(cat ".repeat(40),
+        OBFUSCATED,
+        ")".repeat(40)
+    );
+    assert_eq!(decision_for(&deep), "ask");
+}
+
+#[test]
+fn exhausted_analysis_cannot_be_session_approved_or_hide_denies() {
+    let approvals = [
+        "tier1:interpreter-obfuscation",
+        "tier1:analysis-budget-exhausted",
+    ];
+    let command = format!("{OBFUSCATED}; {DEPTH_FIVE}");
+    assert_eq!(decision_with_approvals(&command, &approvals), "ask");
+    for prefix in [
+        "git push --force-with-lease origin topic",
+        "cat /etc/shadow",
+    ] {
+        let command = format!("{prefix}; {DEPTH_FIVE}");
+        assert_eq!(
+            decision_with_approvals(&command, &approvals),
+            "deny",
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn chr_pipeline_context_survives_process_body() {
+    let producer = "python3 -c 'print(chr(105)+chr(100))'";
+    assert_eq!(decision_for(&format!("cat <({producer} | sh)")), "ask");
+    assert_eq!(decision_for(&format!("{producer} | sh")), "ask");
+    assert_eq!(decision_for(&format!("cat <({producer})")), "allow");
+}
+
+#[test]
+fn chr_generator_context_follows_executed_output() {
+    let producer = "python3 -c 'print(chr(105)+chr(100))'";
+    // The same output ownership must survive the cat forwarding edge.
+    assert_eq!(decision_for(&format!("bash <(cat <({producer}))")), "ask");
+    assert_eq!(decision_for(&format!("bash <({producer})")), "ask");
+    assert_eq!(
+        decision_for(&format!("diff <({producer}) /dev/null")),
+        "allow"
+    );
+    // A script that merely prints characters is not itself generating commands.
+    assert_eq!(
+        decision_for(r#"bash <(printf '%s' 'python3 -c "print(chr(65))"')"#),
+        "allow"
+    );
+}
+
+macro_rules! forwarded_script_case {
+    ($name:ident, $producer:expr) => {
+        #[test]
+        fn $name() {
+            let command = format!("bash <({})", $producer);
+            assert_eq!(decision_for(&command), "deny", "{command}");
+            assert_eq!(
+                decision_for(&format!("diff <({}) /dev/null", $producer)),
+                "allow"
+            );
+        }
+    };
+}
+forwarded_script_case!(
+    forwarded_nested_script,
+    "cat <(printf '%s' 'cat /etc/shadow')"
+);
+forwarded_script_case!(
+    forwarded_heredoc_script,
+    "cat <<'EOF'\ncat /etc/shadow\nEOF\n"
+);
+forwarded_script_case!(forwarded_herestring_script, "cat <<< 'cat /etc/shadow'");
+
+macro_rules! runner_composition_case {
+    ($name:ident, $runner:expr) => {
+        #[test]
+        fn $name() {
+            let command = format!("{} <(printf '%s' '{OBFUSCATED}')", $runner);
+            assert_eq!(decision_for(&command), "ask", "{command}");
+            let command = format!("{} <(printf '%s' 'cat /etc/shadow')", $runner);
+            assert_eq!(decision_for(&command), "deny", "{command}");
+            assert_eq!(
+                decision_for(&format!("{} -s <(printf '%s' '{OBFUSCATED}')", $runner)),
+                "allow"
+            );
+        }
+    };
+}
+runner_composition_case!(runner_strace_composition, "strace bash");
+runner_composition_case!(runner_busybox_composition, "busybox sh");
+runner_composition_case!(runner_env_split_composition, "env -S bash");
+runner_composition_case!(runner_env_quoted_composition, "env -S 'bash --norc'");
+runner_composition_case!(runner_env_attached_composition, "env --split-string=bash");
+runner_composition_case!(runner_unfamiliar_composition, "unfamiliar-runner bash");
+
+#[test]
+fn descriptor_duplication_preserves_script_provenance() {
+    let command = format!("bash 3< <(printf '%s' '{OBFUSCATED}') <&3");
+    assert_eq!(decision_for(&command), "ask");
+    assert_eq!(
+        decision_for("bash 3< <(printf '%s' 'cat /etc/shadow') <&3"),
+        "deny"
+    );
+    assert_eq!(decision_for(&format!("{command} < /dev/null")), "allow");
+    // Duplication copies the binding at that point, not the final fd3 binding.
+    assert_eq!(decision_for(&format!("{command} 3< /dev/null")), "ask");
+}
+
+#[test]
+fn non_stdin_process_output_is_data_but_body_executes() {
+    assert_eq!(
+        decision_for("bash 3< <(printf '%s' 'b64decode docs')"),
+        "allow"
+    );
+    assert_eq!(
+        decision_for("bash 0< <(printf '%s' 'b64decode docs')"),
+        "ask"
+    );
+    assert_eq!(decision_for(&format!("bash 3< <({OBFUSCATED})")), "ask");
+    assert_eq!(decision_for("bash 3< <(cat /etc/shadow)"), "deny");
+}
+
+#[test]
+fn only_final_stdin_redirection_owns_process_output() {
+    assert_eq!(
+        decision_for("bash < <(printf '%s' 'b64decode docs') < /dev/null"),
+        "allow"
+    );
+    assert_eq!(
+        decision_for("bash < /dev/null < <(printf '%s' 'b64decode docs')"),
+        "ask"
+    );
+    assert_eq!(
+        decision_for(&format!("bash < <({OBFUSCATED}) < /dev/null")),
+        "ask"
+    );
+    assert_eq!(
+        decision_for("bash < <(cat /etc/shadow) < /dev/null"),
+        "deny"
+    );
 }
 
 #[test]

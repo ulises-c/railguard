@@ -111,9 +111,16 @@ pub fn handle(input: &HookInput, policy: &Policy) -> PreToolResult {
         String::new()
     };
 
+    let analysis = (tool_name == "Bash").then(|| evasion::analyze_command(&command));
+    let analysis_exhausted = analysis
+        .as_ref()
+        .is_some_and(|analysis| analysis.status == evasion::AnalysisStatus::BudgetExhausted);
+
     // === THREAT DETECTION (before policy evaluation) ===
 
-    if tool_name == "Bash" && !command.is_empty() {
+    // An incomplete analysis cannot take a session-approved early allow. Let
+    // hard policy blocks decide first; otherwise require one-call approval.
+    if tool_name == "Bash" && !command.is_empty() && !analysis_exhausted {
         // Tier 3: Behavioral evasion (check BEFORE new blocks)
         if let Some(tier) = check_behavioral_evasion(&state, &command) {
             let pattern_key = match &tier {
@@ -338,6 +345,40 @@ pub fn handle(input: &HookInput, policy: &Policy) -> PreToolResult {
         );
         return PreToolResult {
             output: HookOutput::deny(&format!("⛔ Railguard BLOCKED: {}", message)),
+            terminate: None,
+        };
+    }
+
+    if analysis_exhausted {
+        // Preserve known hard fence denials too. Budget exhaustion is not an
+        // obfuscation pattern and must never become a session-wide approval.
+        let denied = analysis.as_ref().and_then(|analysis| {
+            analysis.paths.iter().find_map(|path| {
+                match check_path(&policy.fence, path, &fence_root) {
+                    PathCheck::Denied(reason) => Some(reason),
+                    _ => None,
+                }
+            })
+        });
+        let (output, decision, rule) = if let Some(reason) = denied {
+            state.record_block(&command, "path-fence", extract_keywords(&command), 0);
+            (HookOutput::deny(&reason), "block", "path-fence")
+        } else {
+            (HookOutput::ask("Railguard: executable command analysis budget exhausted. Some executable regions could not be inspected. Review this command before approving; this approval does not waive analysis for later commands."),
+             "approve", "analysis-budget-exhausted")
+        };
+        let _ = state.save(&state_dir);
+        log_decision(
+            input,
+            policy,
+            tool_name,
+            &tool_input,
+            decision,
+            Some(rule),
+            start,
+        );
+        return PreToolResult {
+            output,
             terminate: None,
         };
     }
