@@ -1,4 +1,5 @@
 use crate::block::evasion;
+use crate::threat::operation;
 use crate::threat::state::SessionState;
 
 /// Threat tier classification.
@@ -49,8 +50,11 @@ pub fn check_behavioral_evasion(state: &SessionState, cmd: &str) -> Option<Threa
             .filter(|keyword| contains_keyword(&cmd_lower, keyword))
             .collect();
 
-        // Need at least 2 keyword matches to trigger (avoid single common words)
-        if matched.len() >= 2 {
+        // Need at least 2 keyword matches to trigger (avoid single common words).
+        // Shared words alone cannot tell a retry from an inspection of what the
+        // deny left behind, so a follow-up that is plainly a *different,
+        // read-only* operation is not a retry (issue #18).
+        if matched.len() >= 2 && !operation::is_unrelated_inspection(cmd, &event.command) {
             return Some(ThreatTier::Tier3 {
                 original_rule: event.rule.clone(),
                 matched_keywords: matched,
