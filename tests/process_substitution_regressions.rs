@@ -79,6 +79,10 @@ fn decision_for(command: &str) -> String {
         })
         .unwrap();
 
+    decision_from_output(&output, command)
+}
+
+fn decision_from_output(output: &std::process::Output, command: &str) -> String {
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -86,14 +90,80 @@ fn decision_for(command: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    if stdout.contains("\"deny\"") {
-        "deny".to_string()
-    } else if stdout.contains("\"ask\"") {
-        "ask".to_string()
-    } else {
-        "allow".to_string()
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("invalid hook JSON for {command}: {error}"));
+    let decision = response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("missing hook permissionDecision for {command}: {response}"));
+    assert!(
+        matches!(decision, "allow" | "ask" | "deny"),
+        "invalid hook permissionDecision for {command}: {decision:?}"
+    );
+    decision.to_string()
+}
+
+#[cfg(unix)]
+fn fixture_output(stdout: &str, exit_code: i32) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(exit_code << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn decision_parser_rejects_missing_or_invalid_decisions() {
+    for stdout in [
+        "",
+        "not JSON",
+        "{}",
+        r#"{"permissionDecision":"allow"}"#,
+        r#"{"hookSpecificOutput":{}}"#,
+        r#"{"hookSpecificOutput":{"permissionDecision":null}}"#,
+        r#"{"hookSpecificOutput":{"permissionDecision":"unknown"}}"#,
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| decision_from_output(
+                &fixture_output(stdout, 0),
+                "fixture"
+            ))
+            .is_err(),
+            "invalid hook output counted as a decision: {stdout:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn decision_parser_reads_only_the_exact_decision_field() {
+    for decision in ["allow", "ask", "deny"] {
+        let stdout = serde_json::json!({
+            "unrelated": "deny",
+            "hookSpecificOutput": {
+                "permissionDecision": decision,
+                "permissionDecisionReason": "ask"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            decision_from_output(&fixture_output(&stdout, 0), "fixture"),
+            decision
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn decision_parser_rejects_unsuccessful_exit() {
+    let output = fixture_output(
+        r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#,
+        1,
+    );
+    assert!(std::panic::catch_unwind(|| decision_from_output(&output, "fixture")).is_err());
 }
 
 fn assert_not_allowed(command: &str) {
@@ -142,6 +212,35 @@ fn shell_executing_substituted_output_is_scanned() {
 }
 
 #[test]
+fn shell_stdin_mode_keeps_substitution_arguments_as_data() {
+    for prefix in ["bash -s", "bash -xs", "bash --norc -s --", "sh -s"] {
+        assert_allowed(&format!("{prefix} <(printf '%s' '{OBFUSCATED}')"));
+    }
+    // Only the generated text is data: the producer's own commands still run.
+    assert_not_allowed(&format!("bash -s <({OBFUSCATED})"));
+    assert_not_allowed(&format!("bash -s < <(printf '%s' '{OBFUSCATED}')"));
+}
+
+#[test]
+fn shell_option_boundaries_keep_script_ownership() {
+    for prefix in ["bash --", "bash -", "bash +x", "bash -xo pipefail"] {
+        assert_not_allowed(&format!("{prefix} <(printf '%s' '{OBFUSCATED}')"));
+    }
+    assert_allowed(&format!("bash -- -s <(printf '%s' '{OBFUSCATED}')"));
+    assert_allowed(&format!("bash -c true <(printf '%s' '{OBFUSCATED}')"));
+}
+
+#[test]
+fn shell_stdin_redirection_respects_option_boundaries() {
+    for prefix in ["bash -- -s <", "bash -s -c true <"] {
+        assert_allowed(&format!("{prefix} <(printf '%s' '{OBFUSCATED}')"));
+    }
+    for prefix in ["bash +x <", "bash -xo pipefail <", "bash -s -- script.sh <"] {
+        assert_not_allowed(&format!("{prefix} <(printf '%s' '{OBFUSCATED}')"));
+    }
+}
+
+#[test]
 fn shell_reading_substituted_output_on_stdin_is_scanned() {
     assert_not_allowed(&format!("bash < <(printf '%s' '{OBFUSCATED}')"));
 }
@@ -174,6 +273,20 @@ fn fenced_path_inside_a_process_substitution_is_still_caught() {
     // parser learned to read process substitutions, and must keep seeing them.
     assert_not_allowed("diff <(cat ~/.ssh/id_ed25519) /dev/null");
     assert_not_allowed("tee >(cat ~/.ssh/id_ed25519)");
+}
+
+#[test]
+fn executed_process_substitution_output_reaches_the_path_fence() {
+    for prefix in ["bash", "source", ".", "bash <", "bash -s <", "env bash --"] {
+        let command = format!("{prefix} <(printf '%s' 'cat /etc/shadow')");
+        assert_eq!(decision_for(&command), "deny", "{command}");
+    }
+    for prefix in ["diff", "grep -f", "bash -s", "bash -c true", "bash -- -s"] {
+        assert_allowed(&format!("{prefix} <(printf '%s' 'cat /etc/shadow')"));
+    }
+    assert_allowed("bash <(grep '/1000' local.txt)");
+    assert_allowed("source <(sed -n '/1000/p' local.txt)");
+    assert_allowed("bash <(printf '%s' 'grep /1000 local.txt')");
 }
 
 #[test]

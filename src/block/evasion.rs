@@ -502,22 +502,32 @@ fn segment_is_shell_destination(tokens: &[&ShellToken]) -> bool {
 /// than the `/dev/fd/N` placeholder standing in for it, so callers reading a
 /// command's vocabulary see what was written, not what the shell fabricates.
 pub fn shell_words(cmd: &str) -> Vec<String> {
-    let parsed = tokenize_shell(cmd);
     let mut words = Vec::new();
+    collect_shell_words(cmd, 0, &mut words);
+    words
+}
+
+fn collect_shell_words(cmd: &str, depth: usize, words: &mut Vec<String>) {
+    if depth > MAX_EXTRACT_DEPTH {
+        return;
+    }
+    let parsed = tokenize_shell(cmd);
+    // Index once per level instead of searching every substitution for every
+    // word. Adjacent substitutions must cost linear work, not a pairwise scan.
+    let substitutions: std::collections::HashMap<&str, &str> = parsed
+        .process_substitutions
+        .iter()
+        .map(|sub| (sub.placeholder.as_str(), sub.body.as_str()))
+        .collect();
     for token in parsed.tokens {
         let ShellToken::Word(word) = token else {
             continue;
         };
-        match parsed
-            .process_substitutions
-            .iter()
-            .find(|sub| sub.placeholder == word)
-        {
-            Some(sub) => words.extend(shell_words(&sub.body)),
+        match substitutions.get(word.as_str()) {
+            Some(body) => collect_shell_words(body, depth + 1, words),
             None => words.push(word),
         }
     }
-    words
 }
 
 /// The executable code payloads an interpreter/shell is invoked with in `cmd`.
@@ -586,14 +596,15 @@ fn collect_payloads_from_segment(
         collect_interpreter_payloads(&format!("env {command}"), depth + 1, payloads);
     }
     let stdin_is_code = heredoc_body_is_code(&words);
-    collect_executed_substitution_payloads(
+    for sub in executed_process_substitutions(
         tokens,
         &words,
         eff_idx,
         stdin_is_code,
         process_substitutions,
-        payloads,
-    );
+    ) {
+        payloads.push((PayloadKind::Inline, sub.body.clone()));
+    }
     let starts = command_start_indices(&words, eff_idx);
     for (position, &idx) in starts.iter().enumerate() {
         let eff = words.get(idx).map(|w| command_basename(w)).unwrap_or("");
@@ -610,23 +621,22 @@ fn collect_payloads_from_segment(
 /// the text `cmd` prints is executed. Ownership is what makes it code. The same
 /// substitution handed to `diff` or `grep` is data being read, and the quoted
 /// one-liner inside it stays a string (issue #18).
-fn collect_executed_substitution_payloads(
+fn executed_process_substitutions<'a>(
     tokens: &[&ShellToken],
     words: &[&str],
     eff_idx: usize,
     stdin_is_code: bool,
-    process_substitutions: &[ProcessSubstitution],
-    payloads: &mut Vec<(PayloadKind, String)>,
-) {
+    process_substitutions: &'a [ProcessSubstitution],
+) -> Vec<&'a ProcessSubstitution> {
     if process_substitutions.is_empty() {
-        return;
+        return Vec::new();
     }
     let eff = words
         .get(eff_idx)
         .map(|word| command_basename(word))
         .unwrap_or("");
     if !is_shell_or_interpreter(eff) && !matches!(eff, "source" | ".") {
-        return;
+        return Vec::new();
     }
 
     let mut executed: Vec<&str> = Vec::new();
@@ -645,35 +655,86 @@ fn collect_executed_substitution_payloads(
         }
     }
 
-    for word in executed {
-        if let Some(sub) = process_substitutions
-            .iter()
-            .find(|sub| sub.output_is_read && sub.placeholder == word)
-        {
-            payloads.push((PayloadKind::Inline, sub.body.clone()));
-        }
-    }
+    executed
+        .into_iter()
+        .filter_map(|word| {
+            process_substitutions
+                .iter()
+                .find(|sub| sub.output_is_read && sub.placeholder == word)
+        })
+        .collect()
 }
 
 /// Index of the script file a shell or interpreter is told to run, if it is
-/// given one — the first operand that is not a flag or a flag's value. Inline
-/// code (`-c`) means there is no script operand.
+/// given one. Inline code (`-c`) and shell stdin mode (`-s`) leave subsequent
+/// operands as arguments; option values and `--` must not change that ownership.
 fn script_operand_index(words: &[&str], eff_idx: usize, eff: &str) -> Option<usize> {
+    match script_source(words, eff_idx, eff) {
+        ScriptSource::File(idx) => Some(idx),
+        _ => None,
+    }
+}
+
+enum ScriptSource {
+    File(usize),
+    Stdin,
+    InlineOrIncomplete,
+}
+
+/// Shared with stdin classification so a shell cannot simultaneously claim a
+/// script operand and stdin as its program. Non-shell stdin conventions remain
+/// handled by heredoc_body_is_code.
+fn script_source(words: &[&str], eff_idx: usize, eff: &str) -> ScriptSource {
+    let shell = is_shell(eff);
     let mut pending_option_value = false;
+    let mut options_ended = false;
+    let mut stdin_mode = false;
     for (idx, word) in words.iter().enumerate().skip(eff_idx + 1) {
         if std::mem::take(&mut pending_option_value) {
             continue;
         }
+        if options_ended {
+            return if stdin_mode {
+                ScriptSource::Stdin
+            } else {
+                ScriptSource::File(idx)
+            };
+        }
+        if *word == "--" || (shell && *word == "-") {
+            options_ended = true;
+            continue;
+        }
         if is_inline_code_flag(eff, word) {
-            return None;
+            return ScriptSource::InlineOrIncomplete;
         }
         if interpreter_option_takes_value(eff, word) {
             pending_option_value = true;
+        } else if shell && word.len() > 1 && word.starts_with(['-', '+']) && !word.starts_with("--")
+        {
+            // Shell flags may be clustered, and `+` disables a setting. An
+            // option name consumed by -o/-O is not itself a flag or script.
+            for flag in word[1..].chars() {
+                if flag == 's' {
+                    stdin_mode = word.starts_with('-');
+                }
+                if matches!(flag, 'o' | 'O') {
+                    pending_option_value = true;
+                    break;
+                }
+            }
         } else if !(word.len() > 1 && word.starts_with('-')) {
-            return Some(idx);
+            return if stdin_mode {
+                ScriptSource::Stdin
+            } else {
+                ScriptSource::File(idx)
+            };
         }
     }
-    None
+    if pending_option_value {
+        ScriptSource::InlineOrIncomplete
+    } else {
+        ScriptSource::Stdin
+    }
 }
 
 /// Collect the inline code payloads a single command start hands its interpreter:
@@ -825,7 +886,7 @@ fn collect_paths_from_text(text: &str, depth: usize, paths: &mut Vec<String>) {
     let parsed = tokenize_shell(text);
 
     for_each_segment(&parsed.tokens, |segment| {
-        collect_paths_from_segment(segment, depth, paths);
+        collect_paths_from_segment(segment, depth, &parsed.process_substitutions, paths);
     });
 
     for sub in &parsed.substitutions {
@@ -856,7 +917,12 @@ enum NextWord {
 /// `env bash -c '...'` is still recognized as an interpreter invocation), then
 /// treat the remaining words as path operands — except interpreter code
 /// payloads (recursed) and git/gh message text (skipped).
-fn collect_paths_from_segment(tokens: &[&ShellToken], depth: usize, paths: &mut Vec<String>) {
+fn collect_paths_from_segment(
+    tokens: &[&ShellToken],
+    depth: usize,
+    process_substitutions: &[ProcessSubstitution],
+    paths: &mut Vec<String>,
+) {
     let words: Vec<&str> = tokens
         .iter()
         .filter_map(|t| match t {
@@ -879,6 +945,23 @@ fn collect_paths_from_segment(tokens: &[&ShellToken], depth: usize, paths: &mut 
     let is_interp = is_shell_or_interpreter(eff);
     let stdin_is_code = heredoc_body_is_code(&words);
     let program_idx = program_operand_index(&words, eff_idx, eff);
+
+    // Use the same ownership decision as payload extraction, but keep the
+    // producer's shell syntax separate from the literal code it can print.
+    for sub in executed_process_substitutions(
+        tokens,
+        &words,
+        eff_idx,
+        stdin_is_code,
+        process_substitutions,
+    ) {
+        collect_executed_output_paths(
+            &sub.body,
+            depth + 1,
+            !(is_shell(eff) || matches!(eff, "source" | ".")),
+            paths,
+        );
+    }
 
     let mut pending = NextWord::Operand;
     let mut here_string = false;
@@ -939,6 +1022,45 @@ fn collect_paths_from_segment(tokens: &[&ShellToken], depth: usize, paths: &mut 
                 recurse_next = true;
             }
         }
+    }
+}
+
+/// Inspect literal output arguments only when the output is executed. The
+/// producer remains a shell command: a grep/sed program is not an output
+/// literal, and must retain its regex-operand exclusion. Shell-script literals
+/// are parsed as shell commands too; only interpreter code needs substrings.
+fn collect_executed_output_paths(
+    body: &str,
+    depth: usize,
+    interpreter_code: bool,
+    paths: &mut Vec<String>,
+) {
+    if depth > MAX_EXTRACT_DEPTH {
+        return;
+    }
+    let parsed = tokenize_shell(body);
+    for_each_segment(&parsed.tokens, |segment| {
+        let words: Vec<&str> = segment
+            .iter()
+            .filter_map(|token| match token {
+                ShellToken::Word(word) => Some(word.as_str()),
+                _ => None,
+            })
+            .collect();
+        let (eff_idx, _) = resolve_effective_command(&words);
+        let eff = words
+            .get(eff_idx)
+            .map(|word| command_basename(word))
+            .unwrap_or("");
+        let program_idx = program_operand_index(&words, eff_idx, eff);
+        for (idx, word) in words.iter().enumerate().skip(eff_idx + 1) {
+            if Some(idx) != program_idx {
+                extract_paths_scoped(word, depth + 1, interpreter_code, paths);
+            }
+        }
+    });
+    for sub in &parsed.substitutions {
+        collect_executed_output_paths(sub, depth + 1, interpreter_code, paths);
     }
 }
 
@@ -1223,6 +1345,9 @@ fn heredoc_body_is_code(words: &[&str]) -> bool {
             .position(|word| !word.starts_with('-'))
             .is_some_and(|offset| heredoc_body_is_code(&words[eff_idx + 1 + offset..]));
     }
+    if is_shell(eff) {
+        return matches!(script_source(words, eff_idx, eff), ScriptSource::Stdin);
+    }
 
     let mut pending_inline_code = false;
     let mut pending_option_value = false;
@@ -1237,12 +1362,7 @@ fn heredoc_body_is_code(words: &[&str]) -> bool {
             pending_inline_code = true;
         } else if interpreter_option_takes_value(eff, word) {
             pending_option_value = true;
-        } else if *word == "-"
-            || (is_shell(eff)
-                && word.starts_with('-')
-                && !word.starts_with("--")
-                && word[1..].contains('s'))
-        {
+        } else if *word == "-" {
             return true;
         } else if !word.starts_with('-') {
             return false;
@@ -3056,6 +3176,50 @@ mod tests {
     }
 
     #[test]
+    fn test_process_substitution_script_operand_respects_shell_options() {
+        for words in [
+            vec!["bash", "-s", "/dev/fd/63"],
+            vec!["bash", "-xs", "/dev/fd/63"],
+            vec!["bash", "--norc", "-s", "--", "/dev/fd/63"],
+            vec!["sh", "-s", "/dev/fd/63"],
+            vec!["bash", "-c", "true", "/dev/fd/63"],
+            vec!["bash", "--", "-s", "/dev/fd/63"],
+        ] {
+            assert_ne!(
+                script_operand_index(&words, 0, words[0]).map(|idx| words[idx]),
+                Some("/dev/fd/63"),
+                "substitution is an argument, not a script: {words:?}"
+            );
+        }
+        for words in [
+            vec!["bash", "--", "/dev/fd/63"],
+            vec!["bash", "-", "/dev/fd/63"],
+            vec!["bash", "+x", "/dev/fd/63"],
+            vec!["bash", "-o", "pipefail", "/dev/fd/63"],
+            vec!["bash", "-xo", "pipefail", "/dev/fd/63"],
+            vec!["bash", "--rcfile", "-s", "/dev/fd/63"],
+        ] {
+            assert_eq!(
+                script_operand_index(&words, 0, words[0]).map(|idx| words[idx]),
+                Some("/dev/fd/63"),
+                "substitution is the script: {words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_substitution_stdin_ownership_respects_shell_options() {
+        for prefix in ["bash -- -s <", "bash -s -c true <"] {
+            let cmd = format!("{prefix} <(printf '%s' '{PROC_SUB_PAYLOAD}')");
+            assert!(!is_interpreter_obfuscation(&cmd), "stdin is data: {cmd}");
+        }
+        for prefix in ["bash +x <", "bash -xo pipefail <", "bash -s -- script.sh <"] {
+            let cmd = format!("{prefix} <(printf '%s' '{PROC_SUB_PAYLOAD}')");
+            assert!(is_interpreter_obfuscation(&cmd), "stdin is code: {cmd}");
+        }
+    }
+
+    #[test]
     fn test_substituted_output_read_as_data_not_flagged() {
         // The discriminator for the case above: `diff` compares the text, it
         // never runs it, so the quoted one-liner stays a string (issue #18).
@@ -3110,6 +3274,36 @@ mod tests {
     }
 
     #[test]
+    fn test_executed_process_substitution_output_paths() {
+        for prefix in ["bash", "source", ".", "bash <", "bash -s <", "env bash --"] {
+            let cmd = format!("{prefix} <(printf '%s' 'cat /etc/shadow')");
+            assert!(
+                extract_paths_from_command(&cmd).contains(&"/etc/shadow".to_string()),
+                "executed output must reach the path fence: {cmd}"
+            );
+        }
+        for prefix in ["diff", "grep -f", "bash -s", "bash -c true", "bash -- -s"] {
+            let cmd = format!("{prefix} <(printf '%s' 'cat /etc/shadow')");
+            assert!(
+                extract_paths_from_command(&cmd).is_empty(),
+                "data output: {cmd}"
+            );
+        }
+        // The producer is still shell syntax: regex operands are not paths,
+        // even when a shell consumes the producer's output as a script.
+        for cmd in [
+            "bash <(grep '/1000' local.txt)",
+            "source <(sed -n '/1000/p' local.txt)",
+            "bash <(printf '%s' 'grep /1000 local.txt')",
+        ] {
+            assert!(
+                extract_paths_from_command(cmd).is_empty(),
+                "regex data: {cmd}"
+            );
+        }
+    }
+
+    #[test]
     fn test_process_substitution_regex_operand_is_not_a_path() {
         // A substitution body is a command line, not code inside a string, so it
         // keeps word-level path rules: a slash-delimited regex stays data (#32).
@@ -3151,6 +3345,50 @@ mod tests {
         )));
         assert!(!is_interpreter_obfuscation("diff <(foo\\"));
         assert!(extract_paths_from_command("diff <(foo\\").is_empty());
+    }
+
+    #[test]
+    fn test_shell_words_process_substitution_depth_is_bounded() {
+        // The first assertion fails safely on an unbounded implementation,
+        // before the much deeper stack-safety input is attempted.
+        for nesting in [40, 20_000] {
+            let command = format!(
+                "diff {}deep_keyword{} trailing",
+                "<(cat ".repeat(nesting),
+                ")".repeat(nesting)
+            );
+            let words = shell_words(&command);
+            assert_eq!(words.len(), MAX_EXTRACT_DEPTH + 2, "nesting: {nesting}");
+            assert_eq!(words.first().map(String::as_str), Some("diff"));
+            assert_eq!(words.last().map(String::as_str), Some("trailing"));
+            assert!(!words.iter().any(|word| word == "deep_keyword"));
+        }
+        assert_eq!(
+            shell_words("diff <(cat <(git push origin topic)) trailing"),
+            ["diff", "cat", "git", "push", "origin", "topic", "trailing"]
+        );
+    }
+
+    #[test]
+    fn test_shell_words_large_adjacent_substitutions() {
+        // Directly exercise vocabulary extraction, not the hook or payload
+        // counter. Linear lookup has a wide margin under this debug-build
+        // budget; searching the substitution list for each word is quadratic.
+        let count = 32_000;
+        let command = format!("diff {}trailing", "<(printf keyword) ".repeat(count));
+        let start = std::time::Instant::now();
+        let words = shell_words(&command);
+        let elapsed = start.elapsed();
+        assert_eq!(words.len(), count * 2 + 2);
+        assert_eq!(words.first().map(String::as_str), Some("diff"));
+        assert_eq!(words.last().map(String::as_str), Some("trailing"));
+        for pair in words[1..words.len() - 1].chunks_exact(2) {
+            assert_eq!(pair, ["printf", "keyword"]);
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "shell_words lookup exceeded the linear-time budget: {elapsed:?}"
+        );
     }
 
     #[test]
