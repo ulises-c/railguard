@@ -498,15 +498,26 @@ fn segment_is_shell_destination(tokens: &[&ShellToken]) -> bool {
 }
 
 /// Shell words with operators separated and quoted data kept as one word.
+/// A process substitution contributes the words of the command inside it rather
+/// than the `/dev/fd/N` placeholder standing in for it, so callers reading a
+/// command's vocabulary see what was written, not what the shell fabricates.
 pub fn shell_words(cmd: &str) -> Vec<String> {
-    tokenize_shell(cmd)
-        .tokens
-        .into_iter()
-        .filter_map(|token| match token {
-            ShellToken::Word(word) => Some(word),
-            _ => None,
-        })
-        .collect()
+    let parsed = tokenize_shell(cmd);
+    let mut words = Vec::new();
+    for token in parsed.tokens {
+        let ShellToken::Word(word) = token else {
+            continue;
+        };
+        match parsed
+            .process_substitutions
+            .iter()
+            .find(|sub| sub.placeholder == word)
+        {
+            Some(sub) => words.extend(shell_words(&sub.body)),
+            None => words.push(word),
+        }
+    }
+    words
 }
 
 /// The executable code payloads an interpreter/shell is invoked with in `cmd`.
@@ -530,13 +541,18 @@ fn collect_interpreter_payloads(
     let parsed = tokenize_shell(cmd);
 
     for_each_segment(&parsed.tokens, |segment| {
-        collect_payloads_from_segment(segment, depth, payloads);
+        collect_payloads_from_segment(segment, depth, &parsed.process_substitutions, payloads);
     });
 
     // Obfuscation hidden in a command substitution feeding another command is
     // still executable code; recurse it as the path extractor does.
     for sub in &parsed.substitutions {
         collect_interpreter_payloads(sub, depth + 1, payloads);
+    }
+    // The command inside `<(...)`/`>(...)` runs whatever the surrounding command
+    // does with the filename, so its own payloads count regardless of ownership.
+    for sub in &parsed.process_substitutions {
+        collect_interpreter_payloads(&sub.body, depth + 1, payloads);
     }
     for heredoc in &parsed.heredocs {
         if heredoc.body_is_code {
@@ -552,6 +568,7 @@ fn collect_interpreter_payloads(
 fn collect_payloads_from_segment(
     tokens: &[&ShellToken],
     depth: usize,
+    process_substitutions: &[ProcessSubstitution],
     payloads: &mut Vec<(PayloadKind, String)>,
 ) {
     let words: Vec<&str> = tokens
@@ -569,6 +586,14 @@ fn collect_payloads_from_segment(
         collect_interpreter_payloads(&format!("env {command}"), depth + 1, payloads);
     }
     let stdin_is_code = heredoc_body_is_code(&words);
+    collect_executed_substitution_payloads(
+        tokens,
+        &words,
+        eff_idx,
+        stdin_is_code,
+        process_substitutions,
+        payloads,
+    );
     let starts = command_start_indices(&words, eff_idx);
     for (position, &idx) in starts.iter().enumerate() {
         let eff = words.get(idx).map(|w| command_basename(w)).unwrap_or("");
@@ -578,6 +603,77 @@ fn collect_payloads_from_segment(
         let end_idx = starts.get(position + 1).copied().unwrap_or(words.len());
         collect_inline_payloads(tokens, eff, idx, end_idx, stdin_is_code, payloads);
     }
+}
+
+/// A `<(cmd)` filename whose *contents* a shell or interpreter runs — `bash
+/// <(printf …)`, `source <(…)`, `bash < <(…)` — makes `cmd`'s arguments code:
+/// the text `cmd` prints is executed. Ownership is what makes it code. The same
+/// substitution handed to `diff` or `grep` is data being read, and the quoted
+/// one-liner inside it stays a string (issue #18).
+fn collect_executed_substitution_payloads(
+    tokens: &[&ShellToken],
+    words: &[&str],
+    eff_idx: usize,
+    stdin_is_code: bool,
+    process_substitutions: &[ProcessSubstitution],
+    payloads: &mut Vec<(PayloadKind, String)>,
+) {
+    if process_substitutions.is_empty() {
+        return;
+    }
+    let eff = words
+        .get(eff_idx)
+        .map(|word| command_basename(word))
+        .unwrap_or("");
+    if !is_shell_or_interpreter(eff) && !matches!(eff, "source" | ".") {
+        return;
+    }
+
+    let mut executed: Vec<&str> = Vec::new();
+    if let Some(idx) = script_operand_index(words, eff_idx, eff) {
+        executed.push(words[idx]);
+    }
+    // `bash < <(…)` runs the same text, it just arrives on stdin.
+    if stdin_is_code {
+        let mut last_op = "";
+        for token in tokens {
+            match token {
+                ShellToken::Op(op) => last_op = op,
+                ShellToken::Redirection(target) if last_op == "<" => executed.push(target),
+                _ => {}
+            }
+        }
+    }
+
+    for word in executed {
+        if let Some(sub) = process_substitutions
+            .iter()
+            .find(|sub| sub.output_is_read && sub.placeholder == word)
+        {
+            payloads.push((PayloadKind::Inline, sub.body.clone()));
+        }
+    }
+}
+
+/// Index of the script file a shell or interpreter is told to run, if it is
+/// given one — the first operand that is not a flag or a flag's value. Inline
+/// code (`-c`) means there is no script operand.
+fn script_operand_index(words: &[&str], eff_idx: usize, eff: &str) -> Option<usize> {
+    let mut pending_option_value = false;
+    for (idx, word) in words.iter().enumerate().skip(eff_idx + 1) {
+        if std::mem::take(&mut pending_option_value) {
+            continue;
+        }
+        if is_inline_code_flag(eff, word) {
+            return None;
+        }
+        if interpreter_option_takes_value(eff, word) {
+            pending_option_value = true;
+        } else if !(word.len() > 1 && word.starts_with('-')) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Collect the inline code payloads a single command start hands its interpreter:
@@ -666,6 +762,12 @@ pub fn extract_paths_from_command(cmd: &str) -> Vec<String> {
 const MAX_EXTRACT_DEPTH: usize = 4;
 
 fn extract_paths_inner(cmd: &str, depth: usize, paths: &mut Vec<String>) {
+    // Anything reached by recursion is executable code, so it also gets the
+    // substring fallback; only process substitution bodies opt out.
+    extract_paths_scoped(cmd, depth, depth > 0, paths);
+}
+
+fn extract_paths_scoped(cmd: &str, depth: usize, scan_substrings: bool, paths: &mut Vec<String>) {
     if depth > MAX_EXTRACT_DEPTH {
         return;
     }
@@ -698,7 +800,7 @@ fn extract_paths_inner(cmd: &str, depth: usize, paths: &mut Vec<String>) {
     // Recursed payloads are executable code, not a shell command line: a path
     // may be glued to code punctuation that word-splitting can't isolate, so
     // fall back to substring scanning to restore the flat-regex coverage.
-    if depth > 0 {
+    if scan_substrings {
         scan_path_substrings(&expanded_cmd, paths);
         if expanded_cmd != cmd {
             scan_path_substrings(cmd, paths);
@@ -728,6 +830,12 @@ fn collect_paths_from_text(text: &str, depth: usize, paths: &mut Vec<String>) {
 
     for sub in &parsed.substitutions {
         extract_paths_inner(sub, depth + 1, paths);
+    }
+    // A process substitution body is a shell command line, not code inside a
+    // string, so it keeps word-level rules: substring-scanning it would read a
+    // `grep '/1000'` program operand as a path (issue #32).
+    for sub in &parsed.process_substitutions {
+        extract_paths_scoped(&sub.body, depth + 1, false, paths);
     }
     for heredoc in &parsed.heredocs {
         if heredoc.body_is_code {
@@ -1506,12 +1614,26 @@ struct Heredoc {
     body: String,
 }
 
+/// A `<(cmd)` / `>(cmd)` process substitution: `cmd` runs, and the shell hands
+/// the surrounding command a `/dev/fd/N` filename wired to its output or input.
+struct ProcessSubstitution {
+    /// The `/dev/fd/N` word left in the token stream where the substitution
+    /// stood, so the surrounding command keeps its operand positions and the
+    /// word count the rest of the parser indexes by.
+    placeholder: String,
+    body: String,
+    /// `<(cmd)`, whose *output* the surrounding command reads. Only these can be
+    /// executed by a shell handed the filename; `>(cmd)` receives data.
+    output_is_read: bool,
+}
+
 struct TokenizedCommand {
     tokens: Vec<ShellToken>,
     heredocs: Vec<Heredoc>,
     /// `$(...)`/backtick bodies found inside double quotes — they execute, so
     /// they are scanned as sub-commands even though the enclosing word is data.
     substitutions: Vec<String>,
+    process_substitutions: Vec<ProcessSubstitution>,
 }
 
 #[derive(Default)]
@@ -1519,6 +1641,7 @@ struct LexState {
     tokens: Vec<ShellToken>,
     heredocs: Vec<Heredoc>,
     substitutions: Vec<String>,
+    process_substitutions: Vec<ProcessSubstitution>,
     word: String,
     has_word: bool,
     word_has_quoted_part: bool,
@@ -1698,6 +1821,25 @@ fn tokenize_shell(text: &str) -> TokenizedCommand {
                 lex.flush();
                 i += 1;
             }
+            // `<(cmd)` / `>(cmd)`: the shell runs `cmd` and hands the
+            // surrounding command a `/dev/fd/N` filename wired to it. Lexing the
+            // `<` as a redirection would swallow the command word inside and
+            // leave the payload unscanned, so read the body as its own command
+            // and leave the filename where it stood — the surrounding command
+            // keeps the operands it actually receives.
+            '<' | '>' if i + 1 < len && chars[i + 1] == '(' => {
+                let (body, next) = read_substitution(&chars, i + 2);
+                let placeholder = format!("/dev/fd/{}", 63 + lex.process_substitutions.len());
+                for c in placeholder.chars() {
+                    lex.push_char(c);
+                }
+                lex.process_substitutions.push(ProcessSubstitution {
+                    placeholder,
+                    body,
+                    output_is_read: chars[i] == '<',
+                });
+                i = next;
+            }
             '<' => {
                 if i + 2 < len && chars[i + 1] == '<' && chars[i + 2] == '<' {
                     lex.push_redirection("<<<", None);
@@ -1793,6 +1935,7 @@ fn tokenize_shell(text: &str) -> TokenizedCommand {
         tokens: lex.tokens,
         heredocs: lex.heredocs,
         substitutions: lex.substitutions,
+        process_substitutions: lex.process_substitutions,
     }
 }
 
@@ -2875,5 +3018,163 @@ mod tests {
         assert!(extract_paths_from_command("make build # writes to /etc/hosts").is_empty());
         // A mid-word '#' is literal, not a comment.
         assert!(extract_paths_from_command("cat /etc/pass#wd").contains(&"/etc/pass".to_string()));
+    }
+
+    // ───────────────────────────── process substitution ─────────────────────
+
+    /// `python3 -c` payload used throughout the process substitution tests:
+    /// `os.system` in an inline one-liner is the shape the detector exists for.
+    const PROC_SUB_PAYLOAD: &str = r#"python3 -c "import os; os.system(chr(108)+chr(115))""#;
+
+    #[test]
+    fn test_process_substitution_payload_scanned() {
+        // `<(` used to lex as a `<` redirection plus a `(` operator, which ate
+        // the command word inside and left the payload unscanned.
+        assert!(is_interpreter_obfuscation(&format!(
+            "diff <({PROC_SUB_PAYLOAD}) /dev/null"
+        )));
+        // `>(cmd)` runs cmd just as surely; only the direction of the pipe differs.
+        assert!(is_interpreter_obfuscation(&format!(
+            "tee >({PROC_SUB_PAYLOAD})"
+        )));
+    }
+
+    #[test]
+    fn test_shell_executing_substituted_output_flagged() {
+        // `bash <(printf …)` executes what printf prints, so the quoted
+        // one-liner is code — the shell is handed the file as its script.
+        let command =
+            r#"bash <(printf '%s' 'python3 -c "import os; os.system(chr(108)+chr(115))"')"#;
+        assert!(is_interpreter_obfuscation(command));
+        // Same text, arriving on stdin instead of as the script operand.
+        assert!(is_interpreter_obfuscation(
+            r#"bash < <(printf '%s' 'python3 -c "import os; os.system(chr(108))"')"#
+        ));
+        assert!(is_interpreter_obfuscation(
+            r#"source <(printf '%s' 'python3 -c "import os; os.system(chr(108))"')"#
+        ));
+    }
+
+    #[test]
+    fn test_substituted_output_read_as_data_not_flagged() {
+        // The discriminator for the case above: `diff` compares the text, it
+        // never runs it, so the quoted one-liner stays a string (issue #18).
+        assert!(!is_interpreter_obfuscation(
+            r#"diff <(printf '%s' 'python3 -c "import os; os.system(chr(108))"') /dev/null"#
+        ));
+        assert!(!is_interpreter_obfuscation(
+            r#"grep -c os.system <(cat notes.txt)"#
+        ));
+        // A shell running a generated script is only interesting when the
+        // generator's own text carries a signal.
+        assert!(!is_interpreter_obfuscation("bash <(cat setup.sh)"));
+    }
+
+    #[test]
+    fn test_quoted_process_substitution_is_data() {
+        // Inside quotes `<(` is literal text, never an executable region.
+        assert!(!is_interpreter_obfuscation(&format!(
+            r#"echo "<({PROC_SUB_PAYLOAD})""#
+        )));
+        assert!(!is_interpreter_obfuscation(
+            r#"git commit -m 'document <(python3 -c "os.system(...)") usage'"#
+        ));
+    }
+
+    #[test]
+    fn test_process_substitution_keeps_surrounding_operands() {
+        // The substitution is replaced by the `/dev/fd/N` word the shell would
+        // pass, so operands on either side keep their positions and are still
+        // read as operands rather than being swallowed by the redirection.
+        assert_eq!(
+            shell_words("diff <(sort a.txt) b.txt"),
+            vec!["diff", "sort", "a.txt", "b.txt"]
+        );
+        let paths = extract_paths_from_command("diff <(sort /etc/passwd) /etc/shadow");
+        assert!(paths.contains(&"/etc/passwd".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/etc/shadow".to_string()), "{paths:?}");
+        // The fabricated filename itself is never a fence target.
+        assert!(!paths.iter().any(|path| path.starts_with("/dev/fd/")));
+    }
+
+    #[test]
+    fn test_process_substitution_paths_extracted() {
+        // Path-fence parity: a fenced path inside a substitution still reaches
+        // the fence, in both directions.
+        assert!(
+            extract_paths_from_command("diff <(cat ~/.ssh/id_ed25519) /dev/null")
+                .contains(&"~/.ssh/id_ed25519".to_string())
+        );
+        assert!(extract_paths_from_command("tee >(cat ~/.ssh/id_ed25519)")
+            .contains(&"~/.ssh/id_ed25519".to_string()));
+    }
+
+    #[test]
+    fn test_process_substitution_regex_operand_is_not_a_path() {
+        // A substitution body is a command line, not code inside a string, so it
+        // keeps word-level path rules: a slash-delimited regex stays data (#32).
+        for cmd in [
+            r#"diff <(grep -o '/1000' data.txt) expected.txt"#,
+            r#"diff <(sed -n '/1000/p' data.txt) expected.txt"#,
+        ] {
+            assert!(
+                extract_paths_from_command(cmd).is_empty(),
+                "regex operand read as a path: {cmd} -> {:?}",
+                extract_paths_from_command(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_substitution_quotes_and_nesting() {
+        // A `)` inside the body's quotes must not truncate the substitution and
+        // hide what follows it.
+        assert!(is_interpreter_obfuscation(
+            r#"diff <(python3 -c 'print(")"); import base64; base64.b64decode(x)') /dev/null"#
+        ));
+        // A command substitution nested inside the body closes its own parens.
+        assert!(is_interpreter_obfuscation(
+            r#"diff <(echo "$(python3 -c 'import os; os.system(chr(108))')") /dev/null"#
+        ));
+        // Substitutions nested in each other are each read as a command.
+        assert!(is_interpreter_obfuscation(&format!(
+            "diff <(cat <({PROC_SUB_PAYLOAD})) /dev/null"
+        )));
+    }
+
+    #[test]
+    fn test_unterminated_process_substitution_is_lenient() {
+        // Malformed input must still decide, never panic: the hook exiting
+        // non-zero means the call is never adjudicated.
+        assert!(is_interpreter_obfuscation(&format!(
+            "diff <({PROC_SUB_PAYLOAD}"
+        )));
+        assert!(!is_interpreter_obfuscation("diff <(foo\\"));
+        assert!(extract_paths_from_command("diff <(foo\\").is_empty());
+    }
+
+    #[test]
+    fn test_process_substitution_payload_count_stays_linear() {
+        // Each substitution is read once, at one depth. Re-reading bodies per
+        // surrounding word would blow past the hook's five-second budget.
+        let cmd = format!("diff {}", "<(python3 -c x) ".repeat(200));
+        let payloads = interpreter_code_payloads(&cmd);
+        assert!(
+            payloads.len() <= 400,
+            "payload count is superlinear: {}",
+            payloads.len()
+        );
+    }
+
+    #[test]
+    fn test_process_substitution_recursion_is_bounded() {
+        // Nesting past MAX_EXTRACT_DEPTH stops rather than recursing forever.
+        let nested = format!(
+            "diff {}{}{} /dev/null",
+            "<(cat ".repeat(40),
+            PROC_SUB_PAYLOAD,
+            ")".repeat(40)
+        );
+        assert!(!is_interpreter_obfuscation(&nested));
     }
 }
