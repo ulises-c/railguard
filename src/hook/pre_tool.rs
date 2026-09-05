@@ -349,6 +349,36 @@ pub fn handle(input: &HookInput, policy: &Policy) -> PreToolResult {
         };
     }
 
+    // The unconditional container-root denial outranks budget approval even
+    // when fencing or memory protection is disabled. Keep ordinary memory
+    // approvals and early allows below the incomplete-analysis decision.
+    if tool_name == "Bash"
+        && memory_guard::is_memory_delete_command(&command)
+        && analysis.as_ref().is_some_and(|analysis| {
+            analysis
+                .paths
+                .iter()
+                .any(|path| memory_guard::is_memory_container_root(path))
+        })
+    {
+        let _ = state.save(&state_dir);
+        log_decision(
+            input,
+            policy,
+            tool_name,
+            &tool_input,
+            "block",
+            Some("memory-container-root"),
+            start,
+        );
+        return PreToolResult {
+            output: HookOutput::deny(
+                "⛔ Railguard: Memory Safety: deleting ~/.claude or ~/.claude/projects is blocked.",
+            ),
+            terminate: None,
+        };
+    }
+
     if analysis_exhausted {
         // Preserve known hard fence denials too. Budget exhaustion is not an
         // obfuscation pattern and must never become a session-wide approval.
@@ -384,31 +414,6 @@ pub fn handle(input: &HookInput, policy: &Policy) -> PreToolResult {
     }
 
     // === MEMORY GUARD (before path fence, since ~/.claude is denied) ===
-
-    if tool_name == "Bash" && memory_guard::is_memory_delete_command(&command) {
-        let paths = evasion::extract_paths_from_command(&command);
-        if paths
-            .iter()
-            .any(|path| memory_guard::is_memory_container_root(path))
-        {
-            let _ = state.save(&state_dir);
-            log_decision(
-                input,
-                policy,
-                tool_name,
-                &tool_input,
-                "block",
-                Some("memory-container-root"),
-                start,
-            );
-            return PreToolResult {
-                output: HookOutput::deny(
-                    "⛔ Railguard: Memory Safety: deleting ~/.claude or ~/.claude/projects is blocked.",
-                ),
-                terminate: None,
-            };
-        }
-    }
 
     if policy.memory.enabled {
         // For Bash commands, check if they touch memory paths
