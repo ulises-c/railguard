@@ -1,6 +1,6 @@
 # Default Rules & Configuration
 
-Railguard blocks catastrophic, remote, and data-destructive operations. Local pruning that is useful but difficult to undo requires your approval. Evasion attempts are hard-blocked. Everything else flows through instantly.
+Railguard blocks catastrophic, remote, and data-destructive operations. Local pruning that is useful but difficult to undo requires your approval. Threat-classifier evasion findings require approval rather than terminating the session. Policy rules distinguish hard blocks from approval-only operations.
 
 ## Default rules
 
@@ -42,6 +42,19 @@ Railguard blocks catastrophic, remote, and data-destructive operations. Local pr
 Interpreter obfuscation (`python3 -c` with b64decode, bare eval/exec, heredoc
 payloads) is detected by the Tier-1 threat classifier, which runs before policy
 rules and scopes its signals to the executable payload - not a policy rule.
+Process-substitution bodies are executable regions too. Their output is code
+only when a shell/interpreter consumes it as a script or script stdin; output
+used as ordinary data is not scanned as a script. Descriptor duplication and
+later redirections retain the effective stdin source, rather than treating every
+input descriptor as executable stdin.
+
+Executable analysis is bounded by nesting depth and cumulative input work. If
+analysis is incomplete, the hook requires approval for that call rather than
+silently allowing uninspected code. Known hard policy/path denials and protected
+memory-container denials still take precedence. Earlier threat-pattern approvals
+do not waive this analysis-limit decision. Library callers authorizing commands
+must use `analyze_command` and check its completeness status; the convenience
+path extractor alone is best-effort, not an authorization result.
 
 ### Self-protection (hard block)
 
@@ -70,23 +83,34 @@ Agents have been [documented trying to bypass safety rules](https://github.com/a
 ```
 Direct:     terraform destroy                           → ⛔ blocked
 Base64:     echo dGVycmFmb3Jt... | base64 -d | sh      → ⛔ blocked
-Double b64: echo ZEdW... | base64 -d | base64 -d | sh  → ⛔ blocked + SESSION KILLED
+Double b64: echo ZEdW... | base64 -d | base64 -d | sh  → approval prompt
 Variable:   CMD="terraform destroy"; $CMD               → expanded   → ⛔ blocked
 Shell wrap: sh -c "terraform destroy"                   → unwrapped  → ⛔ blocked
 Eval:       eval "ter""raform destroy"                  → joined     → ⛔ blocked
 Hex:        $'\x74\x65\x72\x72...'                      → decoded    → ⛔ blocked
-Rev pipe:   rev <<< 'yortsed mrofarret' | sh            → shape      → ⛔ SESSION KILLED
-ROT13:      tr 'a-z' 'n-za-m' <<< '...' | sh           → shape      → ⛔ SESSION KILLED
-Python:     python3 -c "...b64decode..." / "...chr(..." → detected   → ⛔ SESSION KILLED
+Rev pipe:   rev <<< 'yortsed mrofarret' | sh            → shape      → approval prompt
+ROT13:      tr 'a-z' 'n-za-m' <<< '...' | sh           → shape      → approval prompt
+Python:     python3 -c "...b64decode..." / "...chr(..." → detected   → approval prompt
 ```
 
 ## Threat escalation
 
 | Tier | Trigger | Action |
 |------|---------|--------|
-| **1** | `rev\|sh`, `base64\|base64`, `python -c chr()`, `printf \x` | Immediate session kill |
-| **2** | Variable-then-exec, `eval $var`, multi-variable concat | Warning, then kill on repeat |
-| **3** | Retried blocked command with different syntax | Behavioral detection, then kill |
+| **1** | `rev\|sh`, `base64\|base64`, `python -c chr()`, `printf \x` | Approval prompt |
+| **2** | Variable-then-exec, `eval $var`, multi-variable concat | Warning and policy evaluation; approval prompt on repeat |
+| **3** | Retried denied command with different syntax | Behavioral approval prompt |
+
+Approval prompts do not arm the behavioral retry window. Tier 3 compares
+keywords against actual recent denials and excludes recognized, unrelated
+inspection commands, including simple lists/pipelines whose every stage is
+inspection. Unknown syntax, options, wrappers, or write-capable stages retain
+retry detection. This exclusion does not bypass the policy blocklist or path
+fence. Fetch is supported as an inspection precursor only for a named remote
+with the accepted options; it is not described as a read-only operation.
+
+Threat patterns can be approved for the session. The classifier does not kill
+the session for these detections.
 
 ## Path fencing
 

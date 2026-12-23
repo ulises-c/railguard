@@ -2,11 +2,15 @@
 
 PR: `fix(threat): stop behavioral-evasion & interpreter-obfuscation false positives`
 
-Review status: **Not ready to merge**
+This is the **historical review of `284f763`**, not a verdict on the current
+branch. All four findings below were fixed in subsequent commits; the outcomes
+and later review findings are recorded in
+[`pr-35-fix-plan.md`](pr-35-fix-plan.md).
 
-The state-machine fix is internally consistent, and the standard test and lint
-checks pass. However, end-to-end probes found three security regressions in the
-new payload parser and one false positive in heredoc classification.
+At the reviewed revision, the state-machine fix was internally consistent and
+the standard test and lint checks passed. However, end-to-end probes found
+three security regressions in the new payload parser and one false positive in
+heredoc classification.
 
 ## P1: Command runners bypass interpreter detection
 
