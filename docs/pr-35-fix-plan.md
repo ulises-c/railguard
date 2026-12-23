@@ -347,7 +347,7 @@ makes memory-container denial win over the incomplete-analysis prompt, even
 when path fencing or ordinary memory protection is disabled. Descriptor tests
 cover copies onto stdin and rebinding on either side of a copy.
 
-Verification at `a360848`:
+Checks that passed at `a360848`:
 
 - `cargo build --locked`
 - `cargo test --locked --all-targets --all-features`: 458 passed, zero

@@ -105,14 +105,14 @@ do. Tier 3 compares keywords against recent denials and skips recognized,
 unrelated inspection commands, including simple lists and pipelines whose every
 stage is inspection. Unknown syntax, options, wrappers and stages that can write
 still get retry detection. This exclusion does not skip the policy blocklist or
-the path fence. `git fetch` (only with `--quiet`/`-q`) and `git ls-remote` with
-one named remote count as inspection. Railguard does not treat `git fetch` as
-read-only.
+the path fence. `git fetch` and `git ls-remote` count as inspection when they
+name at most one remote and use no options. `git fetch` can also take
+`--quiet` or `-q`. Railguard does not treat `git fetch` as read-only.
 
-If you approve a threat prompt, Railguard allows that pattern for the rest of
-the session. When analysis completes, later commands that match the pattern
-skip the policy blocklist and the path fence. Railguard does not end the
-session for any tier.
+If you approve a Tier 1, 2 or 3 prompt, Railguard allows that pattern for the
+rest of the session. When analysis completes, later commands that match the
+pattern skip the policy blocklist and the path fence. Railguard does not end
+the session for any tier.
 
 ## Path fencing
 
