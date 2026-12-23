@@ -266,8 +266,8 @@ list.
 This review also found `bash <(printf '%s' "…")` and
 `diff <(python3 -c '…') /dev/null` incorrectly allowed: `<(` was lexed as a
 redirection followed by an operator, losing the executable region. This was
-initially deferred, but is now fixed and covered by hook regressions; see the
-closeout below.
+initially deferred. It was fixed in `5623158` and `cde024a` and is covered by
+hook regressions; see the closeout below.
 
 Not a regression, for the record: `cat <<'EOF' … EOF | bash` is allowed on
 `origin/main`, before these fixes, and after them. A heredoc consumed by a filter
@@ -286,8 +286,8 @@ Independent changes, cheapest and lowest risk first, each verifiable on its own:
 
 ## Merge-readiness closeout
 
-Upstream `railyard-dev/railguard` main through `eb05491` is integrated in
-`33f257d`. The conflict resolution
+The fork's `main` through `eb05491` is merged in `33f257d`. That range includes
+upstream `railyard-dev/railguard` main at `41eb927`. The conflict resolution
 combines executable/stdin ownership with main's regex-operand and RTK-wrapper
 handling. It preserves every test from both parents in the conflicted parser.
 
@@ -296,8 +296,9 @@ Follow-on fixes, kept separate from the merge:
 - `0ffb849`, `ab66658`: Tier 3 compares operation identity before crediting a
   keyword match. Recognized inspection commands, and simple lists/pipelines
   whose every stage qualifies, do not count as a retry of a different denied
-  operation. Options are validated even after operands; unknown flags, casing,
-  executable remote-helper inputs, wrappers and unsafe stages get no exemption.
+  operation. Options are validated even after operands; unknown flags, letter
+  case, executable remote-helper inputs, wrappers and unsafe stages get no
+  exemption.
   Policy blocks and path fencing still evaluate exempted inspection normally.
   Ordinary named-remote fetch is an inspection precursor, not read-only.
 - `5623158`, `cde024a`: process-substitution commands are executable regions;
@@ -335,40 +336,44 @@ replay. Expanded hook probes reproduced 13 failures in 44 cases:
 - Character assembly lost its execution context inside substitutions.
 - Non-stdin and superseded input descriptors were treated as script stdin.
 - Per-segment substitution ownership lookup remained quadratic: independent
-  direct-library tests measured 3.14s at 32k segments and 12.42s at 64k segments,
-  exceeding the hook budget. The keyword lookup fix did not cover this sibling.
+  direct-library tests measured 3.14s at 32k segments and 12.42s at 64k
+  segments, exceeding the hook budget. The keyword lookup fix did not cover
+  this second lookup.
 
 The follow-up at `3ba7b2f` preserves generated-output and descriptor provenance
 and uses a shared substitution index. It reports incomplete analysis explicitly
-instead of treating an empty bounded extraction as permission. `a360848` also
-preserves unconditional memory-container denial ahead of analysis approval, even
+instead of treating an empty bounded extraction as permission. `a360848` then
+makes memory-container denial win over the incomplete-analysis prompt, even
 when path fencing or ordinary memory protection is disabled. Descriptor tests
 cover copies onto stdin and rebinding on either side of a copy.
 
-Parent verification of the integrated source at `a360848`:
+Verification at `a360848`:
 
-- Locked build, all-targets/all-features tests, strict Clippy, formatting, and
-  both worktree/branch whitespace checks passed.
-- 458 tests passed, with zero failures or ignored tests.
+- `cargo build --locked`
+- `cargo test --locked --all-targets --all-features`: 458 passed, zero
+  failures, zero ignored
+- `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- `cargo fmt --all --check`
+- `git diff --check` on the working tree and on the branch diff
 - All 45 distinct hook replay cases passed (50 invocations), including all the
   earlier controls. Command payloads remained inert JSON strings.
-- New memory-priority regressions retain hard root denials and keep ordinary
-  memory snapshot/approval paths below the incomplete-analysis gate.
+- New memory-priority regressions keep hard root denials. Ordinary memory
+  snapshot and approval paths run only after the incomplete-analysis prompt.
 - The 64k direct-library case completed within its five-second regression
-  threshold. The original depth-five path-extractor assertion is explicitly
-  superseded by a hook-level incomplete-analysis `ask`, not claimed as passing;
-  depth-four fenced reads still deny.
+  threshold. The old depth-five path-extractor assertion no longer applies. At
+  depth five the hook now returns `ask`. Fenced reads at depth four still get
+  `deny`.
 - The latest fetched upstream main (`41eb927`) is included. The fork's own
-  `main` (`53b5250`), which is this PR's base, is not: it has 33 commits this branch lacks,
-  and GitHub reports the PR as conflicting.
+  `main` (`53b5250`), which is this PR's base, is not: it has 33 commits this
+  branch lacks, and GitHub reports the PR as conflicting.
 
-Final independent review **rejected `a360848`**. The passing suite and replay
-above do not establish merge readiness. Two independently reproduced findings
-remain:
+The last review **rejected `a360848`**. The passing suite and replay above do
+not establish merge readiness. Two reproduced findings remain open:
 
 - The generated-output visitor recognizes `printf`/`echo` but loses their output
-  behind Bash's `builtin` dispatcher; previously detected fenced paths and
-  interpreter-obfuscation payloads can become `allow` with status `Complete`.
+  behind the Bash `builtin` command (for example `builtin printf`); previously
+  detected fenced paths and interpreter-obfuscation payloads can become `allow`
+  with status `Complete`.
   See `src/block/evasion.rs:1246-1255` and the shared command resolver.
 - Heredoc delimiters are now redirection tokens, and ordinary path collection
   mistakes a path-shaped delimiter for a filesystem operand. An inert heredoc
@@ -376,17 +381,14 @@ remain:
   role and exclude delimiter text from file candidates; see
   `src/block/evasion.rs:1115-1119` and `2086-2090`.
 
-Further automatic fix rounds are paused pending user direction. The original
-checkout has not been advanced to this candidate. No behavioral-waiver blocker
-was found in the earlier review. The pre-existing complete-analysis
-session-approval ordering is outside this delta; the hard-denial precedence
-claim above applies to the new exhausted-analysis path.
+Further automatic fix rounds are paused pending user direction.
 
-Codex CLI could not authenticate (`refresh_token_reused` / HTTP 401);
-credentials and configuration were not changed. Fresh independent Claude and
-Hermes/OpenAI reviewers were used instead. A separate large hook timing replay
-was blocked by the live guard and was not retried; the performance finding
-above comes from direct Rust library calls, not a retry of that hook script.
+Out of scope: when analysis completes, an earlier session approval still
+returns `allow` before policy and path checks. This ordering existed before
+this PR. The hard-denial precedence above applies only to incomplete analysis.
+
+The 64k timing figures come from direct Rust library calls. A hook-level timing
+replay was not run.
 
 Conservative limits remain explicit: quoted/expanded or unknown inspection
 syntax can still prompt; the detector is not a complete shell evaluator. The

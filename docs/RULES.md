@@ -1,6 +1,6 @@
 # Default Rules & Configuration
 
-Railguard blocks catastrophic, remote, and data-destructive operations. Local pruning that is useful but difficult to undo requires your approval. Threat-classifier evasion findings require approval rather than terminating the session. Policy rules distinguish hard blocks from approval-only operations.
+Railguard blocks catastrophic, remote, and data-destructive operations. Local pruning that is useful but difficult to undo requires your approval. Commands that look like evasion ask for approval. They do not end the session. Everything else flows through instantly.
 
 ## Default rules
 
@@ -42,19 +42,18 @@ Railguard blocks catastrophic, remote, and data-destructive operations. Local pr
 Interpreter obfuscation (`python3 -c` with b64decode, bare eval/exec, heredoc
 payloads) is detected by the Tier-1 threat classifier, which runs before policy
 rules and scopes its signals to the executable payload - not a policy rule.
-Process-substitution bodies are executable regions too. Their output is code
-only when a shell/interpreter consumes it as a script or script stdin; output
-used as ordinary data is not scanned as a script. Descriptor duplication and
-later redirections retain the effective stdin source, rather than treating every
-input descriptor as executable stdin.
+Process-substitution bodies (`<(...)`) are executable regions too. Their output
+counts as code only when a shell or interpreter reads it as a script or script
+stdin. After descriptor copies and later redirections, only the input that ends
+up on stdin counts as script stdin.
 
-Executable analysis is bounded by nesting depth and cumulative input work. If
-analysis is incomplete, the hook requires approval for that call rather than
-silently allowing uninspected code. Known hard policy/path denials and protected
-memory-container denials still take precedence. Earlier threat-pattern approvals
-do not waive this analysis-limit decision. Library callers authorizing commands
-must use `analyze_command` and check its completeness status; the convenience
-path extractor alone is best-effort, not an authorization result.
+Executable analysis has limits on nesting depth and total input work. If
+analysis does not complete, the hook asks for approval for that call. Hard
+policy blocks, path-fence denials and memory-container denials still apply
+first. Earlier threat-pattern approvals do not skip this prompt. Library callers
+that authorize commands must use `analyze_command` and check its completeness
+status. `extract_paths_from_command` is best-effort and is not an authorization
+result.
 
 ### Self-protection (hard block)
 
@@ -98,19 +97,22 @@ Python:     python3 -c "...b64decode..." / "...chr(..." → detected   → appro
 | Tier | Trigger | Action |
 |------|---------|--------|
 | **1** | `rev\|sh`, `base64\|base64`, `python -c chr()`, `printf \x` | Approval prompt |
-| **2** | Variable-then-exec, `eval $var`, multi-variable concat | Warning and policy evaluation; approval prompt on repeat |
+| **2** | Variable-then-exec, `eval $var`, multi-variable concat | Warning, then policy evaluation. Any later Tier 2 match in the session: approval prompt |
 | **3** | Retried denied command with different syntax | Behavioral approval prompt |
 
-Approval prompts do not arm the behavioral retry window. Tier 3 compares
-keywords against actual recent denials and excludes recognized, unrelated
-inspection commands, including simple lists/pipelines whose every stage is
-inspection. Unknown syntax, options, wrappers, or write-capable stages retain
-retry detection. This exclusion does not bypass the policy blocklist or path
-fence. Fetch is supported as an inspection precursor only for a named remote
-with the accepted options; it is not described as a read-only operation.
+An approval prompt does not start the Tier 3 retry window. Only real denials
+do. Tier 3 compares keywords against recent denials and skips recognized,
+unrelated inspection commands, including simple lists and pipelines whose every
+stage is inspection. Unknown syntax, options, wrappers and stages that can write
+still get retry detection. This exclusion does not skip the policy blocklist or
+the path fence. `git fetch` (only with `--quiet`/`-q`) and `git ls-remote` with
+one named remote count as inspection. Railguard does not treat `git fetch` as
+read-only.
 
-Threat patterns can be approved for the session. The classifier does not kill
-the session for these detections.
+If you approve a threat prompt, Railguard allows that pattern for the rest of
+the session. When analysis completes, later commands that match the pattern
+skip the policy blocklist and the path fence. Railguard does not end the
+session for any tier.
 
 ## Path fencing
 
